@@ -168,6 +168,21 @@ export const SCHEMA = {
       type: 'string', enum: ['draft', 'start', 'close', 'final', 'always'],
       description: "flow, with text: the instruction's moment: draft (while a plan is drafted), start (as a state that edits files starts), close (before such a state advances; told at its start), final (before the plan completes), always (every turn)",
     },
+    // Listed so the engine passes it as a list: a top-level field the schema leaves out arrives as Claude's text.
+    settings: {
+      type: 'array',
+      description: "define, revise, only when the Library's per-state settings switch is on: the plan's own settings where it differs from its weight. Each is { weight } or { name, on } for a Library instruction, with why (one line) or quote (the user's words). A looser one waits for the user on the draft",
+      items: {
+        type: 'object',
+        properties: {
+          weight: { type: 'string', enum: ['light', 'standard', 'thorough'] },
+          name: { type: 'string' },
+          on: { type: 'boolean' },
+          why: { type: 'string' },
+          quote: { type: 'string' },
+        },
+      },
+    },
     depth: {
       type: 'array',
       description: 'define, for a draft the user locks with /sentinel lock: your answers to what an expert would do here, the rawest material to start from, the methods, and what shows the result is right. Set on for the ones you recommend: they start ticked, and the user unticks what they don\'t want or ticks others as they lock it',

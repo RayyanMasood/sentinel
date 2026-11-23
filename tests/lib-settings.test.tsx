@@ -18,10 +18,13 @@
 // 14. With the switch off the page gets no weight for the plan or a state, so the Map can't show one.
 // 15. A skip is free text, so the page can't say which instruction a state went without, or a skip names one the state
 //     was never told, one Sentinel runs itself, or a state that isn't there.
+// 16. The plan tool's schema leaves settings out, so the engine hands Sentinel the list as text and the plan is refused
+//     for a format Claude got right (seen 2026-11-19).
 import { expect, mock } from 'claude-code/testing'
 import { checkSetting } from '../hooks/quote'
 import { STATE_SETTINGS, act, emptyRun, handsFree, planSettings, settledStates, startCheck, weightFor } from '../hooks/core'
 import { BUILTINS } from '../hooks/builtins'
+import { SCHEMA } from '../hooks/register'
 import type { PlanInput, PlanLibrary, Run } from '../types'
 import { ROOT, TOOL, engine, said, test } from './kit'
 
@@ -446,4 +449,13 @@ test('a skip names the instruction, and only one told at that state can be skipp
   // A plain decision is no skip.
   await skip({ topic: 'naming', choice: 'kebab' })
   expect(st('copy').skips).toHaveLength(1)
+})
+
+// A field the schema doesn't list reaches the plugin as Claude wrote it, and a list written there arrives as a string.
+test('the schema lists settings, and every other list or object the plan tool reads at the top, as what it is', () => {
+  const props = SCHEMA.properties as Record<string, { type?: string; items?: { properties?: object } }>
+  expect(props.settings?.type).toBe('array')
+  expect(Object.keys(props.settings?.items?.properties ?? {}).sort()).toEqual(['name', 'on', 'quote', 'weight', 'why'])
+  for (const k of ['states', 'loops', 'decisions', 'depth', 'points', 'settings', 'order', 'skills', 'files', 'drop', 'redraw']) expect([k, props[k]?.type]).toEqual([k, 'array'])
+  for (const k of ['system', 'when']) expect([k, props[k]?.type]).toEqual([k, 'object'])
 })

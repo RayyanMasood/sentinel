@@ -85,8 +85,8 @@ export const BUILTINS: readonly Builtin[] = [
   },
   {
     name: STATE_SETTINGS, title: 'Settings per state', at: 'draft', kind: 'told', weights: [],
-    text: 'You may set what each state needs, where it differs from the plan. define and revise take these fields though the plan tool\'s schema '
-      + 'doesn\'t list them. On a state: weight (light, standard or thorough) with weightWhy, one line on why, or weightQuote, the user\'s words; and '
+    text: 'You may set what each state needs, where it differs from the plan. define and revise take these fields, though the plan tool\'s schema '
+      + 'lists only settings. On a state: weight (light, standard or thorough) with weightWhy, one line on why, or weightQuote, the user\'s words; and '
       + 'adds, a list of { name, why } naming Library instructions that fire per state. On the plan: settings, a list of { weight } or { name, on }, '
       + 'each with why or quote. A quote is compared with what the user typed: for an instruction turned on or a stricter weight, its name and one more '
       + 'word will do; anything looser needs at least 5 words that name it. A stricter setting applies with its reason shown. A looser one with only a reason waits '
