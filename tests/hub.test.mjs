@@ -439,3 +439,14 @@ test('the open command fails when something else holds the port', async t => {
   assert.equal(r.out, '')
   assert.equal(existsSync(log), false)
 })
+
+test('registration is refused when the target port rejects the token or is not listening', async t => {
+  const h = await hub(t)
+  const s = await session(t)
+  const k = await h.key(s)
+  const closedPort = await freePort()
+  assert.equal((await h.open({ port: closedPort, token: TOKEN, name: 'dead' })).status, 403)
+  const rejecting = await session(t, 403)
+  assert.equal((await h.open({ port: rejecting.address().port, token: TOKEN, name: 'forged' })).status, 403)
+  assert.deepEqual((await h.tabs(k)).tabs.map(x => x.name), ['first'])
+})

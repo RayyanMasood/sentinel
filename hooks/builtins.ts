@@ -56,7 +56,7 @@ export const BUILTINS: readonly Builtin[] = [
   {
     name: 'fails-without-change', title: 'Check fails without the change', at: 'close', kind: 'checks', runs: 2, slow: true, weights: ['thorough'],
     text: "Before a state closes, Sentinel reruns its check in a scratch copy that has the state's test changes but not its "
-      + 'code changes. If the check still passes there, the advance is refused until the check is tightened or Claude records why with a decide about this check. '
+      + 'code changes. If the check still passes there, the advance is refused until the check is tightened or the user approves waiving it via escalate + decide. '
       + "If it fails, Sentinel runs it once more with the code changes in, to tell a real failure from a copy that can't run the check.",
   },
   {
@@ -65,7 +65,7 @@ export const BUILTINS: readonly Builtin[] = [
       + 'the command and its saved output, a rendered image, a log.',
   },
   {
-    name: 'overseer', title: 'Look in when a state runs long or stays stuck', at: 'always', kind: 'checks', weights: ['light', 'standard', 'thorough'],
+    name: 'overseer', title: 'Look in when a state runs long or stays stuck', at: 'always', kind: 'checks', weights: ['standard', 'thorough'],
     cost: 'A read-only Opus agent each time a state passes a mark, and once more at a stuck mark that lasts past its first note. In a small repo one look took 4,000 to 8,000 tokens of output and read 280,000 to 460,000 from the cache.',
     text: "When a state's working time passes 30 minutes, then 1, 2 and 4 hours, Sentinel starts a read-only Opus agent that looks at "
       + 'it from outside. It answers FINE, FASTER or WRONG, and only FASTER and WRONG reach Claude. The run never stops for it. '
@@ -110,7 +110,7 @@ export const BUILTIN_FLOWS: readonly (FlowDef & { weights: Weight[] })[] = [
     states: [
       { id: 'principles', label: "Re-read the project's rules and design docs, and list where this plan's changes depart from them", title: 'Check against the project rules' },
       { id: 'audit', label: 'Review the files this plan changed with three agents (simplicity, bugs, project conventions), and list the findings', title: 'Review the changes', wait: 'after' },
-      { id: 'fix', label: 'Fix the findings the user accepted', title: 'Fix the accepted findings', files: ['**'] },
+      { id: 'fix', label: 'Fix the findings the user accepted', title: 'Fix the accepted findings', wait: 'before' },
       { id: 'docs', label: 'Update the docs this plan made stale', title: 'Update the docs', files: ['**/*.md', 'docs/**'] },
     ],
   },

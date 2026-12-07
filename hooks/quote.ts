@@ -81,15 +81,56 @@ export function checkQuote(doc: string, quote: string): Verdict {
   return w.split(' ').length >= MIN_WORDS || w === whole ? 'ok' : 'short'
 }
 
+// A no-word, up to three words, then a word that loosens: "don't skip", "never turn it off", "do not go light". A no-word
+// before anything else ("don't run fails-first", "no need for it") asks to turn the thing off, so it counts.
+// ponytail: matches words, not meaning, within three words and one clause, so "don't hesitate to skip X" and "turn off X
+// and don't skip the docs" read as refusals; the draft shows the setting with a button to undo it, and Claude can ask again.
+const NEG = String.raw`(?:don[’']?t|dont|do\s+not|doesn[’']?t|does\s+not|never|avoid|forbid|disallow|stop|no|not)`
+const LOOSE = String.raw`(?:skip(?:s|ped|ping)?|drop(?:s|ped|ping)?|disabl(?:e|es|ed|ing)|(?:turn|switch)(?:s|ed|ing)?(?:\s+\S+){0,3}?\s+off|remov(?:e|es|ed|ing)|omit(?:s|ted|ting)?|ignor(?:e|es|ed|ing)|bypass(?:es|ed|ing)?|waiv(?:e|es|ed|ing)|loosen(?:s|ed|ing)?|relax(?:es|ed|ing)?|lighten(?:s|ed|ing)?|weaken(?:s|ed|ing)?|light(?:er)?|standard)`
+const NEGATED_LOOSEN = new RegExp(String.raw`\b${NEG}\b(?:\s+\S+){0,3}?\s+${LOOSE}\b`, 'i')
+const CLAUSE_SPLIT = /[.!?;,\n]+|\b(?:but|however|instead|rather)\b/gi
+
+// True when every whole-word occurrence of `quote` in `doc` sits in a clause that refuses the loosening.
+export function isNegatedLoosen(doc: string, quote: string, name?: string): boolean {
+  const w = squash(quote)
+  const whole = squash(doc)
+  if (!w || !whole) return false
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const nameRe = name ? new RegExp(`(^|[^\\p{L}\\p{N}])${wordsOf(name).map(esc).join('[\\s-]+')}(?=$|[^\\p{L}\\p{N}])`, 'iu') : undefined
+  let found = false
+  for (let at = whole.indexOf(w); at >= 0; at = whole.indexOf(w, at + 1)) {
+    const cutsBefore = isWord(whole[at - 1]) && isWord(w[0])
+    const cutsAfter = isWord(whole[at + w.length]) && isWord(w[w.length - 1])
+    if (cutsBefore || cutsAfter) continue
+    found = true
+    const head = whole.slice(0, at)
+    const punct = Math.max(head.lastIndexOf('.'), head.lastIndexOf('!'), head.lastIndexOf('?'), head.lastIndexOf(';'), head.lastIndexOf(','), head.lastIndexOf('\n'))
+    const base = punct >= 0 ? punct + 1 : 0
+    let start = base
+    for (const m of head.slice(base).matchAll(/\b(?:but|however|instead|rather)\b/gi)) {
+      start = base + m.index! + m[0].length
+    }
+    const before = whole.slice(start, at)
+    const clauses = w.split(CLAUSE_SPLIT).map((part, k) => (k === 0 ? `${before} ${part}` : part).trim()).filter(Boolean)
+    const relevant = nameRe ? clauses.filter(c => nameRe.test(c)) : clauses
+    // The whole clause that names it, so a refusal on either side counts: "don't turn fails-first off", "fails-first
+    // must never be skipped".
+    const okClause = relevant.some(c => !NEGATED_LOOSEN.test(c))
+    if (okClause) return false
+  }
+  return found
+}
+
 // A quote for one setting. short: what it sets and one more word will do, which suits an instruction turned on or a
 // stricter weight. Anything looser keeps the 5-word rule, as "go light" sits inside "don't go light on this", and has to
 // name what it loosens, as any five words the user typed would otherwise unlock it.
-// ponytail: compares words, not meaning, so "don't go light on this" counts; the draft shows it with a button to undo it.
-export function checkSetting(doc: string, quote: string, name: string, short: boolean): Verdict | 'unnamed' {
+export function checkSetting(doc: string, quote: string, name: string, short: boolean): Verdict | 'unnamed' | 'negated' {
   const v = checkQuote(doc, quote)
   const named = namesIn(quote, name)
   if (v === 'short' && short) return named && wordsOf(quote).length > wordsOf(name).length ? 'ok' : 'short'
-  return v === 'ok' && !short && !named ? 'unnamed' : v
+  if (v === 'ok' && !short && !named) return 'unnamed'
+  if (v === 'ok' && !short && named && isNegatedLoosen(doc, quote, name)) return 'negated'
+  return v
 }
 
 const wordsOf = (t: string) => squash(t).split(/[ -]/).map(bare).filter(Boolean)

@@ -18,6 +18,8 @@ export type StateDef = {
   parts?: string[]
   // Skills Claude may call in this state, as the Skill tool names them (plugin:skill). Fixed at the lock.
   skills?: string[]
+  // File globs opened by a non-breaking amend; edits matching only these still hit the breaking-list guard at edit time.
+  amendedFiles?: string[]
   // Where the state came from, while quote-the-source is on. asked: the words it quotes, compared with the sources.
   // added: Claude's reason, when nothing asked for it.
   asked?: string[]; added?: string
@@ -226,6 +228,7 @@ export type Kind = 'plan' | 'edit' | 'check' | 'look' | 'ask'
 export type Call = {
   step: number
   t: string
+  at?: number
   state: string
   kind: Kind
   label: string
@@ -278,8 +281,9 @@ export type Trap = {
   file?: string
   ver?: string
   revisitOf?: number
-  // The overseer looked and said the work is moving: the mark ended, and no new one opens in this visit.
+  // The overseer looked and said the work is moving: the mark ended, and no new one opens during the cooldown.
   muted?: true
+  mutedUntil?: number
 }
 
 // What an overseer answered, by its first word: unclear when it had none, silent when it said nothing or was stopped.
@@ -292,7 +296,7 @@ export type AuditKind = 'refused' | 'blocked' | 'decided' | 'amended' | 'auto' |
 // state: the state that was active when it happened; none for what was decided at the lock.
 // by: 'claude' marks a choice Claude recorded with decide, which is the only kind that can excuse a rerun.
 // skip: an instruction Claude skipped for `state`, by name, so the page can say which.
-export type Audit = { step: number; t: string; kind: AuditKind; text: string; state?: string; by?: 'claude'; skip?: { name: string; why: string } }
+export type Audit = { step: number; t: string; kind: AuditKind; text: string; state?: string; by?: 'claude'; approved?: true; skip?: { name: string; why: string } }
 
 export type Tone = 'ok' | 'err' | 'warn' | 'acc' | 'ask' | 'dim'
 export type LogLine = { t: string; icon: string; tone: Tone; text: string }
@@ -430,6 +434,7 @@ export type Run = {
   lastLoop?: string
   askToken: number
   breakingOk: boolean
+  breakingAt?: number
   quiet: boolean
   auto: number
   // The user's /sentinel pause: the plan is kept but nothing is enforced or recorded.

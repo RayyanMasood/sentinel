@@ -18,7 +18,7 @@
 import { expect } from 'claude-code/testing'
 import type { Run } from '../types'
 import {
-  act, emptyRun, FIRST_MARK_MS, observe, rerunOf, startClock, stopClock, stopSettled, timeDue, timeFacts, timeMarked, timeNote, waitingOn, withSnap, workingMs, type PlanInput,
+  act, emptyRun, FIRST_MARK_MS, heard, observe, rerunOf, startClock, stopClock, stopSettled, timeDue, timeFacts, timeMarked, timeNote, waitingOn, withSnap, workingMs, type PlanInput,
 } from '../hooks/core'
 import { test } from './kit'
 
@@ -308,7 +308,17 @@ test('that decide leaves the rerun on when its reason or choice mentions fails-w
   expect(rerunOf(decided('time on service', 'drop the fails without change rerun next time', 'it is slow'))).toMatchObject({ sha: 'snap1' })
 })
 
-test('a topic naming the check still cancels the rerun', () => {
-  expect(rerunOf(decided('fails-without-change', 'keep it', 'a refactor that keeps the output'))).toBeUndefined()
-  expect(rerunOf(decided('Fails without change', 'keep it', 'a refactor that keeps the output'))).toBeUndefined()
+test('a topic naming the check cancels the rerun once approved via breaking escalation + user reply', () => {
+  expect(act(rerunDue(), { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }, '09:00', {}, at(45)).ok).toBe(false)
+  const approved1 = heard(go(rerunDue(), { action: 'escalate', kind: 'breaking', reason: 'refactor' }, at(44)), at(45))
+  const approved2 = heard(go(rerunDue(), { action: 'escalate', kind: 'breaking', reason: 'refactor' }, at(44)), at(45))
+  expect(rerunOf(go(approved1, { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(46)))).toBeUndefined()
+  expect(rerunOf(go(approved2, { action: 'decide', topic: 'Fails without change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(46)))).toBeUndefined()
+})
+
+test('numeric at timestamps prevent 24-hour modulo wrapping in timeFacts', () => {
+  let r = live()
+  r = observe(r, { kind: 'look', label: 'Read a', fp: 'a' }, '09:00', T0).run
+  r = observe(r, { kind: 'look', label: 'Read b', fp: 'b' }, '11:00', T0 + 26 * 60 * MIN).run
+  expect(timeFacts(r, 'explore')).toMatch(/^longest stretch between calls 26 h by the clock, ended by Read b$/)
 })

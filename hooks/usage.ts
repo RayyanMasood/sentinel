@@ -52,7 +52,11 @@ export const money = (usd: number) => (usd >= 100 ? `$${Math.round(usd)}` : `$${
 const RATES: [string, [number, number, number]][] = [
   ['fable-5-2', [8, 40, 0.2]], ['mythos', [8, 40, 0.2]],
   ['opus-5-5', [4, 20, 0.2]], ['sonnet-5-5', [2, 10, 0.1]], ['haiku-5-5', [0.1, 0.5, 0.01]],
-  ['opus-5', [5, 25, 0.5]], ['sonnet-5', [2, 10, 0.2]], ['haiku-4-5', [1, 5, 0.1]],
+  ['opus-5', [5, 25, 0.5]], ['sonnet-5', [2, 10, 0.2]],
+  ['opus-4-6', [5, 25, 0.5]], ['sonnet-4-6', [3, 15, 0.3]],
+  ['opus-4-5', [5, 25, 0.5]], ['sonnet-4-5', [3, 15, 0.3]], ['haiku-4-5', [1, 5, 0.1]],
+  ['opus-4', [15, 75, 1.5]], ['sonnet-4', [3, 15, 0.3]],
+  ['3-7-sonnet', [3, 15, 0.3]], ['3-5-sonnet', [3, 15, 0.3]], ['3-5-haiku', [0.8, 4, 0.08]],
 ]
 type Tokens = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
 export type Family = 'haiku' | 'sonnet' | 'opus' | 'fable'

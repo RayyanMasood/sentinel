@@ -64,3 +64,15 @@ test('estimate multiplies the agents by the typical and the 90th percentile, and
   assert.equal(estimate({ agents: 8, model: 'gpt-9' }), undefined)
   near(estimate({ agents: 0, model: 'opus' }).usd, 0)
 })
+
+test('claude 4.6, 4.5, 4 and 3.5 models have accurate rates while unknown models remain undefined', () => {
+  near(costOf(million, 'claude-opus-4-6'), 5 + 25 + 0.5 + 6.25)
+  near(costOf(million, 'claude-sonnet-4-6'), 3 + 15 + 0.3 + 3.75)
+  near(costOf(million, 'claude-opus-4-5-20251101'), 5 + 25 + 0.5 + 6.25)
+  near(costOf(million, 'claude-sonnet-4-5'), 3 + 15 + 0.3 + 3.75)
+  near(costOf(million, 'claude-opus-4'), 15 + 75 + 1.5 + 18.75)
+  near(costOf(million, 'claude-sonnet-4'), 3 + 15 + 0.3 + 3.75)
+  near(costOf(million, 'claude-3-5-sonnet-20241022'), 3 + 15 + 0.3 + 3.75)
+  near(costOf(million, 'claude-3-5-haiku'), 0.8 + 4 + 0.08 + 1)
+  assert.equal(costOf(million, 'claude-unknown-99'), undefined)
+})

@@ -99,7 +99,7 @@ let current = null
 
 // Each session's page has its own port, and so its own storage. The theme is kept here and handed to them.
 const theme = () => store.get('theme') ?? (sysDark.matches ? 'dark' : 'light')
-const hand = t => t.frame.contentWindow?.postMessage({ theme: theme() }, '*')
+const hand = t => t.frame.contentWindow?.postMessage({ theme: theme() }, `http://127.0.0.1:${t.id}`)
 function paintTheme() {
   root.dataset.theme = theme()
   for (const t of tabs.values()) hand(t)

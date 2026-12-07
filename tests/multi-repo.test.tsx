@@ -118,7 +118,7 @@ test('its work is applied in its repository, named with the repository folder, a
   const before = eng.runs.length
   await stopMember($, clock, 'm-1', 'Added the search box.')
   // The check runs in the outer folder, so a project-relative check finds its folder.
-  expect(eng.commands.at(-1)).toBe(`(cd '${outer}' && cd shop-web && npm test); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${outer}' && {\ncd shop-web && npm test\n}); echo "[sentinel] exit $?"`)
   const after = eng.runs.slice(before).filter(x => x.argv[0] === 'git')
   expect(after.filter(x => x.argv[1] === 'add').every(x => x.cwd === inner)).toBe(true)
   expect(after.find(x => x.argv.includes('--binary') && x.argv[1] === 'diff')!.argv.slice(1)).toEqual(['diff', '--cached', '--binary', 'HEAD', '--', ':(glob,icase)src/**'])
@@ -188,7 +188,7 @@ test("the visit's snapshot is of the state's repository, and the rerun without t
   expect([add!.cwd, add!.argv[5]]).toEqual([A, 'snap1'])
   expect(eng.runs.some(x => x.argv[0] === 'node' && x.argv.slice(3).join(' ') === `${A}/node_modules ${outer}/node_modules`)).toBe(true)
   expect(eng.files[`${inner}/tests/refund.test.ts`]).toBe('test v1')
-  expect(eng.commands.filter(c => c.includes('/sentinel-wo-')).every(c => c.startsWith(`(cd '${outer}' && cd shop-api && npm test)`))).toBe(true)
+  expect(eng.commands.filter(c => c.includes('/sentinel-wo-')).every(c => c.startsWith(`(cd '${outer}' && {\ncd shop-api && npm test\n})`))).toBe(true)
   cleanedUp(eng, outer, 'shop-api', A)
   const log = runOf(eng).log.map((l: any) => l.text)
   expect(log).toContain('api · check fails without the change')

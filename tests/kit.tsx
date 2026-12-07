@@ -13,7 +13,8 @@ function fakeGit(files: Record<string, string>, argv: string[], stdin?: string, 
   const sub = argv.find(a => a === 'ls-files' || a === 'hash-object')
   if (!sub) return undefined
   const key = (name: string) => `${ROOT}/${name}`
-  // The whole project's file list, as the update check asks for it: tracked and new (-co), or only the new ones (-o).
+  // The whole project's file list, as the update check asks for it: tracked and new (-co), or only the new ones (-o), or staged (-s).
+  if (sub === 'ls-files' && argv.includes('-s')) return ''
   if (sub === 'ls-files' && !argv.includes('--') && !argv.includes('-d')) {
     const all = Object.keys(files).filter(f => f.startsWith(`${ROOT}/`) && !f.startsWith(`${ROOT}/.sentinel/`)).map(f => f.slice(ROOT.length + 1))
     return (argv.includes('-o') ? untracked : [...all, ...untracked, ...deleted]).join('\n')
@@ -51,7 +52,11 @@ export function engine(on: any) {
   let cwd = ROOT
   let quoting = false
   let root = ROOT
-  on('session.root', () => ({ value: root }))
+  let rootFails = false
+  on('session.root', () => {
+    if (rootFails) throw new Error('root unavailable')
+    return { value: root }
+  })
   // What the engine reports of the limits and the session's cost.
   // A promise holds the reading back until the test settles it.
   let usage: object | Promise<object> = { rateLimits: [] }
@@ -230,8 +235,8 @@ export function engine(on: any) {
   // Whether the project's .gitignore ignores .claude/worktrees/, as git check-ignore answers: exit 0 ignored, 1 not.
   let ignores = false
   on('process.run', async (_: unknown, e: any) => {
-    // Sentinel waits on a check by running sleep. It answers at once here, so Sentinel waits on its clock instead.
-    if (e.argv[0] === 'sleep') return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    // Sentinel waits on a check by running sleep or node setTimeout. It answers at once here, so Sentinel waits on its clock instead.
+    if (e.argv[0] === 'sleep' || (e.argv[0] === 'node' && e.argv[1] === '-e' && /setTimeout/.test(e.argv[2] ?? ''))) return { value: { exitCode: 0, stdout: '', stderr: '' } }
     await fire(e.argv[1])
     // Node deleting a flow file, or a preset's folder with all in it.
     if (e.argv[0] === 'node' && /rmSync/.test(e.argv[2])) {
@@ -283,7 +288,7 @@ export function engine(on: any) {
   })
   return {
     files, submitted, commands, reads, runs, spawns, sent, statuses, outs, stops, toasts, memory, store,
-    helperEnv: () => helperEnv, setRoot: (d: string) => (root = d), setRepos: (r?: string[]) => (repos = r), setHub: (code?: number) => (hubExit = code), setHelperFails: (f: boolean) => (helperFails = f),
+    helperEnv: () => helperEnv, setRoot: (d: string) => (root = d), setRootFails: (f: boolean) => (rootFails = f), setRepos: (r?: string[]) => (repos = r), setHub: (code?: number) => (hubExit = code), setHelperFails: (f: boolean) => (helperFails = f),
     setUsage: (u: object | Promise<object>) => (usage = u), setUsageFails: (f: boolean) => (usageFails = f), setTools: (t: string[]) => (tools = t),
     setBash: (b: typeof shell) => (shell = b), setCwd: (d: string) => (cwd = d), setAgents: (a: typeof agents) => (agents = a), setSpawnDeny: (d?: string) => (spawnDeny = d), setPatch: (p: string) => (patch = p), setNames: (n: string) => (names = n),
     setSendDeny: (d?: string) => (sendDeny = d), setDuring: (at: string, run: () => Promise<unknown>) => (during = { at, run }), agents: () => agents,
@@ -325,5 +330,17 @@ export async function endTurn($: any, { tasks = [] as object[], reason = 'answer
   await $.turn.complete({ answer, durationMs: 1, isAborted: reason === 'aborted', turnId: 't', reason })
 }
 
+const withOrigin = ($: any) => {
+  if (!$?.command?.run) return $
+  const cmd = Object.create($.command, {
+    run: {
+      value: (arg: any, ...more: any[]) => $.command.run(arg && typeof arg === 'object' && !('origin' in arg) ? { ...arg, origin: { kind: 'composer' } } : arg, ...more),
+      enumerable: true, configurable: true, writable: true,
+    },
+  })
+  return Object.create($, { command: { value: cmd, enumerable: true, configurable: true, writable: true } })
+}
+const wrap = (fn: any) => (fn.length === 0 ? fn : ($: any, ...rest: any[]) => fn(withOrigin($), ...rest))
+
 // Tests on a mock clock can take seconds on a busy machine. The kit's 5 s limit made them fail at random, and only a real hang needs one.
-export const test = (name: string, ...rest: any[]) => (rest.length === 2 ? kitTest(name, { timeoutMs: 30_000, ...rest[0] }, rest[1]) : kitTest(name, { timeoutMs: 30_000 }, rest[0]))
+export const test = (name: string, ...rest: any[]) => (rest.length === 2 ? kitTest(name, { timeoutMs: 30_000, ...rest[0] }, wrap(rest[1])) : kitTest(name, { timeoutMs: 30_000 }, wrap(rest[0])))

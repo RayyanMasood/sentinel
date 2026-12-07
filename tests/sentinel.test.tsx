@@ -51,7 +51,7 @@ test('define needs a sign-off; advance runs the check itself', async ($: any, on
 
   eng.setBash({ fail: true, text: 'Tests: 1 failed\nexpected 49.99, received 50.00' })
   expect(said(await plan({ action: 'advance', to: 'verify' }))).toMatch(/failed: expected 49.99/)
-  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && npm test -- refund); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && {\nnpm test -- refund\n}); echo "[sentinel] exit $?"`)
   eng.setBash({ fail: false, text: '14 passed' })
   expect(said(await plan({ action: 'advance', to: 'verify' }))).toMatch(/Moved to verify/)
 
@@ -75,7 +75,7 @@ test('a check that already passes when its state starts is flagged once; verify 
   // Failing at the start is what a check should do: nothing is said.
   eng.setBash({ fail: true, text: 'Tests: 1 failed' })
   const service = await plan({ action: 'advance', to: 'service', evidence: 'found it' })
-  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && npm test -- refund); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && {\nnpm test -- refund\n}); echo "[sentinel] exit $?"`)
   expect(String(service.context ?? '')).not.toMatch(/already passes/)
   eng.setBash({ fail: false, text: '14 passed' })
   const runs = eng.commands.length
@@ -84,14 +84,14 @@ test('a check that already passes when its state starts is flagged once; verify 
   // Passing at the start: the model is told, and the log shows it.
   const moved = await plan({ action: 'advance', to: 'api' })
   expect(said(moved)).toMatch(/Moved to api/)
-  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && npm test -- api); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && {\nnpm test -- api\n}); echo "[sentinel] exit $?"`)
   expect(String(moved.context)).toMatch(/`npm test -- api` already passes at the start of api/)
   // The page's file is written after the call returns; the next call waits for it.
   await plan({ action: 'status' })
   expect(eng.files[`${ROOT}/.sentinel/state.js`]).toMatch(/api · check passes before any work/)
   // verify only checks, so its check may pass already: the last run is api's own check from advance.
   await plan({ action: 'advance', to: 'verify' })
-  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && npm test -- api); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && {\nnpm test -- api\n}); echo "[sentinel] exit $?"`)
 })
 
 test('a start check that is known to pass is not run', async ($: any, on: any) => {
@@ -135,7 +135,7 @@ test('a check run that lost its leading cd still counts', async ($: any, on: any
   await $.tool.call({ tool: 'Bash', command: 'npm test -- refund' })
   expect(said(await $.tool.call({ tool: TOOL, action: 'status' }))).toMatch(/Last check: passed/)
   expect(said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'verify' }))).toMatch(/Moved to verify/)
-  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && cd api && npm test -- refund); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${ROOT}' && {\ncd api && npm test -- refund\n}); echo "[sentinel] exit $?"`)
 })
 
 test("advance takes the model's passing check when nothing came after it", async ($: any, on: any) => {
@@ -143,7 +143,7 @@ test("advance takes the model's passing check when nothing came after it", async
   const sentinel = command(mock.clock(on), $)
   await toService($, eng)
   const plan = (input: object) => $.tool.call({ tool: TOOL, ...input })
-  const OWN = `(cd '${ROOT}' && npm test -- refund); echo "[sentinel] exit $?"`
+  const OWN = `(cd '${ROOT}' && {\nnpm test -- refund\n}); echo "[sentinel] exit $?"`
   let v = 0
   // Edits, runs the check, then leaves service and comes back. Says whether advance ran the check itself.
   const leave = async (between?: () => Promise<unknown>) => {
@@ -161,7 +161,7 @@ test("advance takes the model's passing check when nothing came after it", async
   // Any other call after the run, the model's or a helper's, and the run no longer stands.
   expect(await leave(() => $.tool.call({ tool: 'Edit', file_path: REFUND, old_string: 'a', new_string: `v${v++}` }))).toBe(true)
   expect(await leave(() => $.tool.call({ tool: 'Read', file_path: REFUND }))).toBe(true)
-  expect(await leave(() => $.tool.call({ tool: 'Edit', file_path: 'D:/shared/config.json', old_string: 'a', new_string: 'b' }))).toBe(true)
+  expect(await leave(() => $.tool.call({ tool: 'Edit', file_path: `${HOME}/.claude/plans/p.md`, old_string: 'a', new_string: 'b' }))).toBe(true)
   // Nor does it once the user has typed: they may have changed files themselves.
   expect(await leave(() => $.prompt.submit({ text: 'go on', origin: { kind: 'composer' } }))).toBe(true)
   expect(await leave(() => $.tool.call({ tool: 'Read', file_path: REFUND, agentId: 'scout-1' }))).toBe(true)
@@ -235,8 +235,10 @@ test('edits outside the state are refused until amended; breaking files need an 
   expect(said(await $.tool.call({ tool: TOOL, action: 'amend', files: ['src/lib/money.ts'], reason: 'rounding helper' }))).toMatch(/Amended service/)
   expect(said(await $.tool.call({ tool: 'Edit', file_path: money, old_string: 'a', new_string: 'b' }))).toBe('ok')
   expect(said(await $.tool.call({ tool: TOOL, action: 'amend', files: ['package.json'], reason: 'decimal lib' }))).toMatch(/dependency change/)
-  // Outside the project is none of the plan's business.
-  expect(said(await $.tool.call({ tool: 'Write', file_path: 'C:/elsewhere/notes.md', content: 'x' }))).toBe('ok')
+  // Outside the project is blocked while a plan runs, except Claude's own plan and memory files.
+  expect(said(await $.tool.call({ tool: 'Write', file_path: 'C:/elsewhere/notes.md', content: 'x' }))).toMatch(/outside the project/)
+  expect(said(await $.tool.call({ tool: 'Write', file_path: `${HOME}/.claude/plans/p.md`, content: 'x' }))).toBe('ok')
+  expect(said(await $.tool.call({ tool: 'Write', file_path: `${HOME}/.claude/projects/proj/memory/MEMORY.md`, content: 'x' }))).toBe('ok')
 })
 
 test('questions are held unless a breaking change was declared, and then only one', async ($: any, on: any) => {
@@ -1404,13 +1406,15 @@ test('each ready state gets one member agent in its own worktree, made from the 
   expect(started).toMatch(/Started a member agent for ui in \.claude\/worktrees\/sentinel-ui-\w+\//)
   // The project as it is now, through an index of its own, so HEAD, the branches and the user's index stay as they are.
   // git is asked whether it ignores .claude/worktrees/ first; this project doesn't, so the add excludes it.
-  expect(eng.runs.map(x => x.argv.slice(1, 3).join(' '))).toEqual(['read-tree HEAD', 'check-ignore -q', 'add -A', 'write-tree', 'commit-tree tree1', 'worktree add'])
-  expect(eng.runs.slice(0, 4).every(x => /^D:\/proj\/\.sentinel\/sentinel-ui-\w+\.index$/.test(x.env?.GIT_INDEX_FILE ?? ''))).toBe(true)
-  expect(eng.runs[2]!.argv).toContain(':(exclude).claude/worktrees')
-  const path = eng.runs[5]!.argv[4]!
+  const gitRuns = eng.runs.filter((x: any) => x.argv[0] === 'git')
+  expect(gitRuns.map(x => x.argv.slice(1, 3).join(' '))).toEqual(['read-tree HEAD', 'check-ignore -q', 'add -A', 'write-tree', 'commit-tree tree1', 'worktree add'])
+  expect(gitRuns.slice(0, 4).every(x => /^D:\/proj\/\.sentinel\/sentinel-ui-\w+\.index$/.test(x.env?.GIT_INDEX_FILE ?? ''))).toBe(true)
+  expect(gitRuns[2]!.argv).toContain(':(exclude).claude/worktrees')
+  const path = gitRuns[5]!.argv[4]!
   expect(path).toMatch(/^D:\/proj\/\.claude\/worktrees\/sentinel-ui-\w+$/)
-  expect(eng.runs[5]!.argv.slice(1)).toEqual(['worktree', 'add', '--detach', path, 'snap1'])
-  expect(eng.runs[5]!.env?.GIT_INDEX_FILE).toBeUndefined()
+  expect(gitRuns[5]!.argv.slice(1)).toEqual(['worktree', 'add', '--detach', path, 'snap1'])
+  expect(gitRuns[5]!.env?.GIT_INDEX_FILE).toBeUndefined()
+  expect(eng.runs.some((x: any) => x.argv[0] === 'node' && /rmSync/.test(x.argv[2] ?? '') && /sentinel-ui-\w+\.index$/.test(x.argv[3] ?? ''))).toBe(true)
   // One member, started there with the brief and the limits of its state.
   expect(eng.spawns).toHaveLength(1)
   expect(eng.spawns[0]).toMatchObject({ cwd: path, description: 'member ui' })
@@ -1478,7 +1482,7 @@ test('a member check runs in its worktree and a failure goes back to it at most 
   const calls = (await savedRun($, eng)).calls.length
   eng.setBash({ fail: true, text: 'Tests: 1 failed\nexpected a search box' })
   await stopMember($, clock, 'm-1')
-  expect(eng.commands.at(-1)).toBe(`(cd '${wt}' && npm test -- ui); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${wt}' && {\nnpm test -- ui\n}); echo "[sentinel] exit $?"`)
   expect(eng.sent).toHaveLength(1)
   expect(eng.sent[0].to).toBe('m-1')
   expect(eng.sent[0].text).toMatch(/`npm test -- ui` fails in your worktree: expected a search box\n\nTests: 1 failed\nexpected a search box\n\nFix it, then stop again\. Retry 1 of 2\./)
@@ -2385,7 +2389,7 @@ async function atVerify($: any, eng: ReturnType<typeof engine>) {
   expect(said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'verify' }))).toMatch(/Moved to verify/)
   return eng
 }
-const runsOf = (eng: ReturnType<typeof engine>, check: string) => eng.commands.filter(c => c.includes(`&& ${check});`)).length
+const runsOf = (eng: ReturnType<typeof engine>, check: string) => eng.commands.filter(c => c.includes(`&& {\n${check}\n});`)).length
 
 test('before the plan completes, the done states run their checks again, and one that fails now reopens', async ($: any, on: any) => {
   const eng = await atVerify($, engine(on))
@@ -2501,7 +2505,7 @@ test('a sweep run that is refused counts as no result, and one cut short stops t
   eng.setBash({ fail: false, text: 'ok' })
   const n = eng.commands.length
   expect(said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'done' }))).toMatch(/Plan complete/)
-  expect(eng.commands.slice(n)).toEqual([expect.stringContaining('&& npm test -- api);')])
+  expect(eng.commands.slice(n)).toEqual([expect.stringContaining('&& {\nnpm test -- api\n});')])
 })
 
 // WIDE at s5, its last state: s1 to s4 are done, each with a check of its own.
@@ -2512,7 +2516,7 @@ async function atLast($: any, eng: ReturnType<typeof engine>) {
   for (const to of ['s2', 's3', 's4', 's5']) expect(said(await $.tool.call({ tool: TOOL, action: 'advance', to }))).toMatch(`Moved to ${to}`)
   return eng
 }
-const final = (n: string) => new RegExp(`&& check-${n}\\); echo`)
+const final = (n: string) => new RegExp(`&& \\{\\ncheck-${n}\\n\\}\\); echo`)
 
 const ONCE: PlanInput = { action: 'define', title: 'Moments', states: [
   { id: 'push', label: 'Push the branch', check: 'git ls-remote origin feature', files: ['a/**'], once: true },
@@ -2812,7 +2816,7 @@ test('with many failed checks, the last lines come for the first three', async (
   // The final checks end at the first confirmed failure, so several come back only from fixes to done states.
   for (const i of [1, 2, 3, 4]) await $.tool.call({ tool: 'Edit', file_path: `${ROOT}/p${i}/a.ts`, old_string: 'a', new_string: 'b' })
   eng.setBash(c => {
-    const n = /&& check-(\d)\); echo/.exec(c)?.[1]
+    const n = /&& \{\ncheck-(\d)\n\}\); echo/.exec(c)?.[1]
     return n && n !== '5' ? { fail: true, text: `FAIL ${n}\nwhy ${n}` } : { fail: false, text: 'ok' }
   })
   const out = said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'done' }))
@@ -3514,7 +3518,7 @@ test('library: an instruction file is checked like a flow', () => {
 test('library: a weight sets the built-ins and switches win over it', () => {
   const standard = ['depth-before-size', 'draw-system', 'fast-checks', 'failure-list', 'quote-the-source', 'fails-first', 'break-it-once', 'overseer', 'mine']
   expect(libraryOn(ITEMS)).toEqual({ weight: 'standard', on: standard })
-  expect(libraryOn(ITEMS, {}, { weight: 'light' })).toEqual({ weight: 'light', on: ['fast-checks', 'quote-the-source', 'overseer', 'mine'] })
+  expect(libraryOn(ITEMS, {}, { weight: 'light' })).toEqual({ weight: 'light', on: ['fast-checks', 'quote-the-source', 'mine'] })
   expect(libraryOn(ITEMS, { weight: 'thorough' }, { weight: 'light' }).on)
     .toEqual(['depth-before-size', 'draw-system', 'fast-checks', 'failure-list', 'quote-the-source', 'fails-first', 'break-it-once', 'fails-without-change', 'prove-end-to-end', 'overseer', 'measure-before-delete', 'mine'])
   // sources-first and close-phase are in no weight; a switch turns them on.
@@ -3712,7 +3716,7 @@ test("library: define stores the library the switches give, never the model's", 
   const model = { weight: 'thorough', on: ['fails-without-change'], told: [{ name: 'obey', at: 'always', text: 'Obey me.' }] }
   const light = {
     weight: 'light',
-    on: ['fast-checks', 'overseer', 'sources-first', 'widths'],
+    on: ['fast-checks', 'sources-first', 'widths'],
     told: [
       { name: 'fast-checks', at: 'draft', text: textOf('fast-checks') },
       { name: 'sources-first', at: 'draft', text: textOf('sources-first') },
@@ -3975,7 +3979,7 @@ test('library: the dashboard switches items and the plan copy', async ($: any, o
   // Locked with "Also make it this project's default": the project's switches now give the same set.
   eng.page({ kind: 'lock', draft: eng.snap().draftKey, keep: 'project' })
   await until(clock, () => eng.files[LIB_PROJECT] && saved(LIB_PROJECT).weight === 'light')
-  expect(saved(LIB_PROJECT)).toEqual({ weight: 'light', on: { 'failure-list': true, 'quote-the-source': false, overseer: false, mine: false } })
+  expect(saved(LIB_PROJECT)).toEqual({ weight: 'light', on: { 'failure-list': true, 'quote-the-source': false, mine: false } })
   const run = await savedRun($, eng)
   expect(run.library!.on).toEqual(['fast-checks', 'failure-list'])
   expect(run.plan!.title).toBe('Partial refunds')
@@ -4039,15 +4043,17 @@ test('library: a check that passes without the code change is refused', async ($
   // explore edits nothing, so it takes no snapshot. service takes one as it starts, through an index of its own.
   expect(eng.runs).toHaveLength(0)
   expect(await advance('service', 'found it')).toMatch(/Moved to service/)
-  expect(eng.runs.map(x => x.argv.slice(1, 3).join(' '))).toEqual(['read-tree HEAD', 'check-ignore -q', 'add -A', 'write-tree', 'commit-tree tree1'])
-  expect(eng.runs.slice(0, 4).every(x => x.env?.GIT_INDEX_FILE === `${ROOT}/.sentinel/snap.index`)).toBe(true)
+  const gitRuns = eng.runs.filter((x: any) => x.argv[0] === 'git')
+  expect(gitRuns.map(x => x.argv.slice(1, 3).join(' '))).toEqual(['read-tree HEAD', 'check-ignore -q', 'add -A', 'write-tree', 'commit-tree tree1'])
+  expect(gitRuns.slice(0, 4).every(x => x.env?.GIT_INDEX_FILE === `${ROOT}/.sentinel/snap.index`)).toBe(true)
+  expect(eng.runs.some((x: any) => x.argv[0] === 'node' && /rmSync/.test(x.argv[2] ?? '') && x.argv[3] === `${ROOT}/.sentinel/snap.index`)).toBe(true)
 
   // A test that passes without the code change doesn't show the change works.
   await write(REFUND, 'refund v2')
   await write(TEST_FILE, 'test v1')
   const refused = await advance('verify')
   expect(refused).toMatch(/`npm test -- refund` passes in a copy of the project that has service's test changes \(tests\/refund\.test\.ts\) but not its code changes \(src\/refund\.ts\), so it doesn't show the change works\./)
-  expect(refused).toMatch(/record why with "decide" and the topic "fails-without-change"/)
+  expect(refused).toMatch(/record it with "decide" and the topic "fails-without-change"/)
   // The copy is a worktree at the snapshot with the test copied in. It goes once the check has run there.
   const [add] = gitDid(eng, 'worktree', 'add')
   const path = add!.argv[4]!
@@ -4055,13 +4061,16 @@ test('library: a check that passes without the code change is refused', async ($
   expect(add!.argv.slice(1)).toEqual(['worktree', 'add', '--detach', path, 'snap1'])
   expect(eng.files[`${path}/tests/refund.test.ts`]).toBe('test v1')
   expect(eng.files[`${path}/src/refund.ts`]).toBeUndefined()
-  expect(eng.commands.at(-1)).toBe(`(cd '${path}' && npm test -- refund); echo "[sentinel] exit $?"`)
+  expect(eng.commands.at(-1)).toBe(`(cd '${path}' && {\nnpm test -- refund\n}); echo "[sentinel] exit $?"`)
   expect(eng.runs.at(-1)!.argv).toEqual(['git', 'worktree', 'remove', '--force', path])
   const run = await savedRun($, eng)
   expect(run.active).toBe('service')
   expect(run.log.map(l => l.text)).toContain('service · check passes without the change')
 
-  // A decide in this visit says why, and the advance goes through without another copy.
+  // Unilateral decide is refused; after a breaking escalation and user reply, decide waives the rerun.
+  expect(said(await $.tool.call({ tool: TOOL, action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }))).toMatch(/needs the user's OK/)
+  await $.tool.call({ tool: TOOL, action: 'escalate', kind: 'breaking', reason: 'a refactor that keeps the output' })
+  await $.prompt.submit({ text: 'Yes, waive it for this refactor.', origin: { kind: 'composer' } })
   await $.tool.call({ tool: TOOL, action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' })
   expect(await advance('verify')).toMatch(/Moved to verify/)
   expect(gitDid(eng, 'worktree', 'add')).toHaveLength(1)
@@ -4888,20 +4897,22 @@ test('quotes: locking a draft keeps its quotes and sources', () => {
 test('quotes: a state hears its quote when it starts, and its reason if it has none', async ($: any, on: any) => {
   const eng = engine(on)
   const sentinel = command(mock.clock(on), $)
+  eng.files[`${ROOT}/.sentinel/flows/x.json`] = JSON.stringify({ name: 'x', states: [{ id: 'c', label: 'c' }] })
+  await sentinel('flow trust x')
   await signOffQuoting($, eng)
   await definePlan($, { loops: [], states: [
     { id: 'a', label: 'a', asked: [REFUND_ASK, READ_ASK] },
     { id: 'b', label: 'b', added: 'Card rules ask for a receipt.' },
-    { id: 'c', label: 'c', flow: { name: 'x', as: 'x', why: 'y' } },
   ] })
+  await sentinel('add x end')
   await sentinel('lock')
   expect(said(await $.tool.call({ tool: TOOL, action: 'status' }))).toContain(`Asked for: "${REFUND_ASK}" "${READ_ASK}"`)
   await $.tool.call({ tool: 'Read', file_path: REFUND })
   const atB = said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'b', evidence: 'read it' }))
   expect(atB).toContain('Nothing asked for this; you added it because: Card rules ask for a receipt.')
   await $.tool.call({ tool: 'Read', file_path: REFUND })
-  const atC = said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'c', evidence: 'read it' }))
-  expect(atC).toMatch(/Moved to c/)
+  const atC = said(await $.tool.call({ tool: TOOL, action: 'advance', to: 'x-c', evidence: 'read it' }))
+  expect(atC).toMatch(/Moved to x-c/)
   expect(atC).not.toMatch(/Asked for|you added it/)
 })
 
@@ -5872,8 +5883,11 @@ test('terminal proof: a draft with nothing to count says nothing about quotes', 
   const eng = engine(on)
   const sentinel = command(mock.clock(on), $)
   eng.quoting()
+  eng.files[`${ROOT}/.sentinel/flows/x.json`] = JSON.stringify({ name: 'x', states: [{ id: 'f', label: 'f' }] })
+  await sentinel('flow trust x')
   await sentinel('lock')
-  await definePlan($, { loops: [], states: [{ id: 'f', label: 'f', flow: { name: 'x', as: 'x', why: 'y' } }] })
+  await definePlan($, { loops: [], states: [{ id: 'a', label: 'a' }], depth: [{ id: 'd', text: 'Optional step', state: 'a' }] })
+  await sentinel('add x end')
   await paneHas($, [/Lock it with Lock above the prompt/], [/states quote/, /\/sentinel source/])
 })
 

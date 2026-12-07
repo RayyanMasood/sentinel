@@ -2,7 +2,7 @@
 //   node --test tests/quote.test.mjs
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { checkQuote, namesIn, nearest, sectionOf, sectionsOf, spanOf, squash, unquoted } from '../hooks/quote.ts'
+import { checkQuote, checkSetting, namesIn, nearest, sectionOf, sectionsOf, spanOf, squash, unquoted } from '../hooks/quote.ts'
 
 const PLAN = `# Studio bookings
 
@@ -189,4 +189,31 @@ test('a name counts only with its words together and in order, and an empty name
   assert.equal(namesIn('dev game', 'game-dev'), false)
   assert.equal(namesIn('turn it off', ''), false)
   assert.equal(namesIn('turn the overseers off', 'overseer'), false)
+})
+
+test('a no-word before anything but a loosening word still asks to turn the thing off', () => {
+  for (const said of [
+    "Don't run fails-first on this plan, the suite takes an hour",
+    'We do not need fails-first for this plan at all',
+    "There's no need to run fails-first on this plan",
+    'Avoid running fails-first on this plan please',
+    'Turn off fails-first for this plan please',
+  ]) assert.equal(checkSetting(said, said, 'fails-first', false), 'ok', said)
+})
+
+test('a no-word that governs a loosening word refuses it, whether the name sits inside it or after it', () => {
+  for (const [name, said] of [
+    ['light', "don't go light on this plan please"],
+    ['fails-first', 'never skip fails-first on this plan please'],
+    ['fails-first', 'do not turn off fails-first on this plan'],
+    ['fails-first', "don't turn fails-first off on this plan"],
+    ['fails-first', 'please stop skipping fails-first on this plan'],
+    ['fails-first', 'don’t skip fails-first for this plan please'],
+    ['fails-first', 'fails-first must never be skipped on this plan'],
+  ]) assert.equal(checkSetting(said, said, name, false), 'negated', said)
+})
+
+test('a refusal in one clause does not reach a request in another', () => {
+  const said = "don't go light on this plan, turn off fails-first for the docs"
+  assert.equal(checkSetting(said, 'turn off fails-first for the docs', 'fails-first', false), 'ok')
 })

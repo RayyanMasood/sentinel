@@ -112,3 +112,25 @@ test("a second session on the project's port takes another one", async () => {
   two.child.kill()
   assert.notEqual(other, port)
 })
+
+test('ping requires the token and returns 204', async () => {
+  assert.equal((await send('/ping')).status, 403)
+  assert.equal((await send('/ping?k=wrong')).status, 403)
+  const r = await send(`/ping?k=${token}`)
+  assert.equal(r.status, 204)
+  assert.equal(r.text, '')
+})
+
+test('state.js returns an ETag and answers 304 when unchanged', async () => {
+  const r1 = await send(`/state.js?k=${token}`)
+  assert.equal(r1.status, 200)
+  assert.ok(r1.headers.etag)
+  const r2 = await send(`/state.js?k=${token}`, { headers: { 'if-none-match': r1.headers.etag } })
+  assert.equal(r2.status, 304)
+  assert.equal(r2.text, '')
+  writeFileSync(join(dir, 'state.js'), 'window.__sentinel && window.__sentinel({ updated: true })\n')
+  const r3 = await send(`/state.js?k=${token}`, { headers: { 'if-none-match': r1.headers.etag } })
+  assert.equal(r3.status, 200)
+  assert.notEqual(r3.headers.etag, r1.headers.etag)
+  assert.match(r3.text, /updated/)
+})

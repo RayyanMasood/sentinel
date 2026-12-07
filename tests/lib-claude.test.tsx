@@ -88,9 +88,12 @@ test('a weight, a preset and a needed MCP go through the same way, each with its
   expect(json(LIB)).toEqual({ weight: 'thorough', preset: 'game-dev', mcps: ['Unity'] })
 })
 
-test('no quote, an earlier message, a prompt the user did not type or words that name something else change nothing', async ($: any, on: any) => {
-  const { typed, library, files } = await session($, on)
+test('refusals, reading, subagents and user-only actions make no changes', async ($: any, on: any) => {
+  const { eng, typed, library, sentinel, files } = await session($, on)
   const was = files()
+  expect(await library('library')).toBe(await sentinel('library'))
+  expect(await library('preset')).toBe(await sentinel('preset'))
+  expect(await library('mcp')).toBe(await sentinel('mcp'))
   expect(await library('off overseer')).toMatch(/needs "quote"/)
   // Nothing typed yet.
   expect(await library('off overseer', 'turn the overseer off for this project')).toMatch(/hasn't typed anything/)
@@ -107,7 +110,30 @@ test('no quote, an earlier message, a prompt the user did not type or words that
   expect(await library('weight standard', 'use the standard library for this parser')).toMatch(/doesn't say "weight"/)
   await typed('none of these tests pass yet, so carry on')
   expect(await library('preset none', 'none of these tests pass yet')).toMatch(/doesn't name preset/)
+  // Subagent cannot change the Library.
+  await typed('turn the overseer off for this project, it is noisy')
+  expect(await library('off overseer', 'turn the overseer off for this project', { agentId: 'helper' })).toMatch(/Only the main conversation/)
+  // User-only actions remain refused.
+  eng.files[`${ROOT}/.sentinel/instructions/cloned.json`] = JSON.stringify({ at: 'close', text: 'From a teammate.' })
+  const run = JSON.stringify(eng.files[`${ROOT}/.sentinel/run.json`] ?? null)
+  const cases: [string, string, RegExp][] = [
+    ['trust cloned', 'please trust the cloned instruction for me', /shell commands/],
+    ['flow trust cloned', 'please trust the cloned instruction for me', /shell commands/],
+    ['flow save project', 'save that flow for this project please', /shell commands/],
+    ['preset delete game-dev', 'delete the game-dev preset, I am done with it', /can't be undone/],
+    ['on state-settings', 'turn state-settings on for this project please', /Only the user turns state-settings/],
+    ['off state-settings', 'turn state-settings off for this project please', /Only the user turns state-settings/],
+    ['hands-free', 'go hands-free for the rest of this plan', /Library's own commands/],
+    ['parallel on', 'turn parallel on for this project please', /Library's own commands/],
+    ['lock', 'lock it, the plan looks good to me', /Library's own commands/],
+    ['reset', 'reset the plan, we start over now', /Library's own commands/],
+  ]
+  for (const [command, words, why] of cases) {
+    await typed(words)
+    expect(await library(command, words)).toMatch(why)
+  }
   expect(files()).toBe(was)
+  expect(JSON.stringify(eng.files[`${ROOT}/.sentinel/run.json`] ?? null)).toBe(run)
 })
 
 test('a looser change needs five of their words, and turning one on needs its name and one more', async ($: any, on: any) => {
@@ -182,31 +208,6 @@ test('a change for every project or the preset needs that place in their words',
   expect(await library('on overseer preset', 'turn the overseer back on in the game-dev preset')).toMatch(/^overseer is on in the preset game-dev\./)
 })
 
-test('trust, saving a flow, deleting a preset, the experimental switch and anything outside the Library stay the user\'s', async ($: any, on: any) => {
-  const { eng, typed, library, files } = await session($, on)
-  eng.files[`${ROOT}/.sentinel/instructions/cloned.json`] = JSON.stringify({ at: 'close', text: 'From a teammate.' })
-  const was = files()
-  const run = JSON.stringify(eng.files[`${ROOT}/.sentinel/run.json`] ?? null)
-  const cases: [string, string, RegExp][] = [
-    ['trust cloned', 'please trust the cloned instruction for me', /shell commands/],
-    ['flow trust cloned', 'please trust the cloned instruction for me', /shell commands/],
-    ['flow save project', 'save that flow for this project please', /shell commands/],
-    ['preset delete game-dev', 'delete the game-dev preset, I am done with it', /can't be undone/],
-    ['on state-settings', 'turn state-settings on for this project please', /Only the user turns state-settings/],
-    ['off state-settings', 'turn state-settings off for this project please', /Only the user turns state-settings/],
-    ['hands-free', 'go hands-free for the rest of this plan', /Library's own commands/],
-    ['parallel on', 'turn parallel on for this project please', /Library's own commands/],
-    ['lock', 'lock it, the plan looks good to me', /Library's own commands/],
-    ['reset', 'reset the plan, we start over now', /Library's own commands/],
-  ]
-  for (const [command, words, why] of cases) {
-    await typed(words)
-    expect(await library(command, words)).toMatch(why)
-  }
-  expect(files()).toBe(was)
-  expect(JSON.stringify(eng.files[`${ROOT}/.sentinel/run.json`] ?? null)).toBe(run)
-})
-
 test('a change while a plan runs leaves the running plan as it locked, and says it counts from the next plan', async ($: any, on: any) => {
   const { eng, typed, library, json } = await session($, on)
   await $.tool.call({ tool: 'ExitPlanMode' })
@@ -218,21 +219,4 @@ test('a change while a plan runs leaves the running plan as it locked, and says 
   expect(await library('off overseer', 'turn the overseer off for this project')).toMatch(/The running plan keeps the Library it locked with; this counts from the next plan\./)
   expect(json(LIB)).toEqual({ on: { overseer: false } })
   expect(JSON.stringify(running().library)).toBe(locked)
-})
-
-test('a subagent can\'t change the Library', async ($: any, on: any) => {
-  const { typed, library, files } = await session($, on)
-  const was = files()
-  await typed('turn the overseer off for this project, it is noisy')
-  expect(await library('off overseer', 'turn the overseer off for this project', { agentId: 'helper' })).toMatch(/Only the main conversation/)
-  expect(files()).toBe(was)
-})
-
-test('reading the Library, the presets or the needed MCPs needs no quote and changes nothing', async ($: any, on: any) => {
-  const { library, sentinel, files } = await session($, on)
-  const was = files()
-  expect(await library('library')).toBe(await sentinel('library'))
-  expect(await library('preset')).toBe(await sentinel('preset'))
-  expect(await library('mcp')).toBe(await sentinel('mcp'))
-  expect(files()).toBe(was)
 })

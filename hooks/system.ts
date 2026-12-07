@@ -143,7 +143,11 @@ export function formatSystem(map: SystemMap): string {
 // Parts nested by their parent ids, each level in id order.
 export function treeOf(map: SystemMap): SysTreePart[] {
   const kids = new Map<string | undefined, SysPart[]>()
-  for (const p of [...map.parts].sort(byId)) kids.set(p.parent, [...(kids.get(p.parent) ?? []), p])
+  for (const p of [...map.parts].sort(byId)) {
+    const list = kids.get(p.parent)
+    if (list) list.push(p)
+    else kids.set(p.parent, [p])
+  }
   const grow = (parent?: string): SysTreePart[] => (kids.get(parent) ?? []).map(p => ({ ...p, kids: grow(p.id) }))
   return grow()
 }
@@ -165,25 +169,95 @@ export type Git = (args: string[], stdin?: string) => Promise<string>
 
 const spec = (g: string) => (/[*?[]/.test(g) ? `:(glob)${g}` : g)
 const rows = (s: string) => s.split(/\r?\n/).filter(Boolean)
+function submodulesOf(stageOut: string): Set<string> {
+  const out = new Set<string>()
+  for (const line of rows(stageOut)) {
+    const m = /^160000\s+[0-9a-f]+\s+\d+\t(.+)$/.exec(line)
+    if (m) out.add(m[1]!)
+  }
+  return out
+}
 
 // A part's files as one hash. It covers tracked and new files, since Sentinel never commits and a part Claude builds
-// is new files. A tracked file that is gone from disk is left out (git hash-object stops on it), so a deletion changes the hash.
-// ponytail: a file name with a line break in it is not hashed. Use -z and a NUL-separated hash step if one turns up.
+// is new files. A tracked file that is gone from disk or a submodule gitlink (160000) is left out.
 export async function fingerprint(globs: string[] | undefined, git: Git): Promise<Fingerprint> {
   if (!globs?.length) return { none: 'no files' }
   const specs = ['--', ...globs.map(spec)]
   let all: string
   let gone: string
+  let stage: string
   try {
-    all = await git(['-c', 'core.quotepath=off', 'ls-files', '-co', '--exclude-standard', ...specs])
-    gone = await git(['-c', 'core.quotepath=off', 'ls-files', '-d', ...specs])
+    ;[all, gone, stage] = await Promise.all([
+      git(['-c', 'core.quotepath=off', 'ls-files', '-co', '--exclude-standard', ...specs]),
+      git(['-c', 'core.quotepath=off', 'ls-files', '-d', ...specs]),
+      git(['-c', 'core.quotepath=off', 'ls-files', '-s', ...specs]).catch(() => ''),
+    ])
   } catch {
     return { none: 'no git' }
   }
   const deleted = new Set(rows(gone))
-  const names = [...new Set(rows(all))].filter(f => !deleted.has(f)).sort()
-  const hashes = names.length ? rows(await git(['hash-object', '--stdin-paths'], `${names.join('\n')}\n`)) : []
+  const subs = submodulesOf(stage)
+  const names = [...new Set(rows(all))].filter(f => !deleted.has(f) && !subs.has(f)).sort()
+  let hashes: string[]
+  try {
+    hashes = names.length ? rows(await git(['hash-object', '--stdin-paths'], `${names.join('\n')}\n`)) : []
+  } catch {
+    return { none: 'no git' }
+  }
   return { hash: fnv(names.map((f, i) => `${f} ${hashes[i]}`).join('\n')), files: names.length }
+}
+
+// Batched fingerprint computation across many parts with a single repo listing and hash-object run.
+export async function fingerprintMany(
+  entries: { id: string; globs?: string[] }[],
+  git: Git,
+  match: (glob: string, path: string) => boolean,
+): Promise<Record<string, Fingerprint>> {
+  const out: Record<string, Fingerprint> = {}
+  const active: { id: string; globs: string[] }[] = []
+  for (const e of entries) {
+    if (!e.globs?.length) out[e.id] = { none: 'no files' }
+    else active.push({ id: e.id, globs: e.globs })
+  }
+  if (!active.length) return out
+  let all: string, gone: string, stage: string
+  try {
+    ;[all, gone, stage] = await Promise.all([
+      git(['-c', 'core.quotepath=off', 'ls-files', '-co', '--exclude-standard']),
+      git(['-c', 'core.quotepath=off', 'ls-files', '-d']),
+      git(['-c', 'core.quotepath=off', 'ls-files', '-s']).catch(() => ''),
+    ])
+  } catch {
+    for (const e of active) out[e.id] = { none: 'no git' }
+    return out
+  }
+  const deleted = new Set(rows(gone))
+  const subs = submodulesOf(stage)
+  const allFiles = [...new Set(rows(all))].filter(f => !deleted.has(f) && !subs.has(f)).sort()
+  const matched = new Map<string, string[]>()
+  const needed = new Set<string>()
+  for (const e of active) {
+    const files = allFiles.filter(f => e.globs.some(g => match(g, f)))
+    matched.set(e.id, files)
+    for (const f of files) needed.add(f)
+  }
+  const needList = [...needed].sort()
+  const hashByFile = new Map<string, string>()
+  if (needList.length) {
+    let hashes: string[]
+    try {
+      hashes = rows(await git(['hash-object', '--stdin-paths'], `${needList.join('\n')}\n`))
+    } catch {
+      for (const e of active) out[e.id] = { none: 'no git' }
+      return out
+    }
+    needList.forEach((f, i) => hashByFile.set(f, hashes[i] ?? ''))
+  }
+  for (const e of active) {
+    const files = matched.get(e.id) ?? []
+    out[e.id] = { hash: fnv(files.map(f => `${f} ${hashByFile.get(f)}`).join('\n')), files: files.length }
+  }
+  return out
 }
 
 const squash = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase()
@@ -360,7 +434,9 @@ export function unmappedFolders(map: SystemMap, files: string[], match: (glob: s
     const slash = f.indexOf('/')
     if (slash < 1 || OWN.test(f)) continue
     const dir = f.slice(0, slash)
-    byFolder.set(dir, [...(byFolder.get(dir) ?? []), f])
+    const list = byFolder.get(dir)
+    if (list) list.push(f)
+    else byFolder.set(dir, [f])
   }
   return [...byFolder]
     .filter(([, list]) => !list.some(f => globs.some(g => match(g, f))))
@@ -448,7 +524,11 @@ export function checkDrawing(map: SystemMap, states: DrawnState[], exists: Set<s
       if (!p) errors.push(`State ${s.id} names "${pid}", which is not on the map.`)
       else if (p.kind === 'outside') errors.push(`State ${s.id} names "${pid}", which is outside the project. Sentinel does not track outside parts.`)
       else if (groups.has(pid)) errors.push(`State ${s.id} names "${pid}", which has parts inside it. Name the parts inside.`)
-      else builders.set(pid, [...(builders.get(pid) ?? []), s])
+      else {
+        const list = builders.get(pid)
+        if (list) list.push(s)
+        else builders.set(pid, [s])
+      }
     }
   }
   for (const p of map.parts) {

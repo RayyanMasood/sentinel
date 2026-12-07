@@ -391,7 +391,7 @@ inRun('a stuck look answers only WRONG or FINE, and its prompt holds what the st
 })
 
 // 12
-inRun('FINE on a stuck look lifts the stuck mark for the rest of the visit, and tells Claude', async ({ $, eng, clock }) => {
+inRun('FINE on a stuck look lifts the stuck mark for a cooldown, then re-arms, and tells Claude', async ({ $, eng, clock }) => {
   await stuckTwice($, eng)
   await fromAgent($, eng.agents()[0]!.id, 'FINE\nIt reads the fixture each time to compare the outputs.')
   await clock.advance(1)
@@ -401,9 +401,12 @@ inRun('FINE on a stuck look lifts the stuck mark for the rest of the visit, and 
   const r = await runNow(eng, clock)
   expect(r.traps).toHaveLength(1)
   expect(r.traps[0].end).toBeDefined()
-  // More circling in this visit opens no new mark and carries no note.
-  expect(await circle($, 20)).toEqual([])
+  // During the 2*K cooldown, circling opens no new mark.
+  expect(await circle($, 12)).toEqual([])
   expect((await runNow(eng, clock)).traps).toHaveLength(1)
+  // Once past the cooldown, circling opens a new stuck mark.
+  expect((await circle($, 8)).length).toBeGreaterThanOrEqual(1)
+  expect((await runNow(eng, clock)).traps).toHaveLength(2)
   await until(clock, () => logOf(eng).some(l => l.startsWith('service · overseer: fine')))
 })
 

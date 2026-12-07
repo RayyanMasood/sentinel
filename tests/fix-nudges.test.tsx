@@ -30,13 +30,13 @@ const handsFree = async ($: any, clock: any) => {
   await clock.settle()
 }
 
-test('a question reaches the user who typed in the last 15 minutes, and is held once they have been away longer', async ($: any, on: any) => {
+test('a question reaches the user who typed in the last 2 minutes, and is held once they have been away longer', async ($: any, on: any) => {
   const { clock } = await at($, on, 'service')
   // Nothing typed in this session yet: held.
   expect(said(await ask($))).toMatch(/holds this question/)
   await typed($, 'Use whichever rounding the ledger uses.')
   expect(said(await ask($))).toBe('answered')
-  await clock.advance(14 * MIN)
+  await clock.advance(1 * MIN)
   expect(said(await ask($))).toBe('answered')
   await clock.advance(2 * MIN)
   expect(said(await ask($))).toMatch(/holds this question/)

@@ -3,7 +3,7 @@
 // `node tests/only.mjs fix-decide`.
 import { expect } from 'claude-code/testing'
 import type { Run } from '../types'
-import { act, emptyRun, observe, rerunOf, stopSettled, withSnap, type PlanInput } from '../hooks/core'
+import { act, emptyRun, heard, observe, rerunOf, stopSettled, withSnap, type PlanInput } from '../hooks/core'
 import { test } from './kit'
 
 const T0 = Date.UTC(2026, 9, 26, 9, 0, 0)
@@ -57,13 +57,21 @@ test('words in the dialog that name the check leave the rerun on', () => {
   expect(rerunOf(edited(answered))).toMatchObject({ sha: 'snap1' })
 })
 
-test("Claude's own decide about the check skips the rerun", () => {
-  const decided = go(inService(), { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(3))
+const approveBreaking = (r: Run, now: number) => heard(go(r, { action: 'escalate', kind: 'breaking', reason: 'a refactor that keeps the output' }, now), now + 1)
+
+test('unilateral decide about fails-without-change is refused without user approval', () => {
+  const res = act(inService(), { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }, '09:00', {}, at(3))
+  expect(res.ok).toBe(false)
+  expect(rerunOf(edited(res.run))).toMatchObject({ sha: 'snap1' })
+})
+
+test("Claude's decide about the check skips the rerun after breaking escalation + user reply", () => {
+  const decided = go(approveBreaking(inService(), at(3)), { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(4))
   expect(rerunOf(edited(decided))).toBeUndefined()
 })
 
 test('the wording "Fails without change" counts too', () => {
-  const decided = go(inService(), { action: 'decide', topic: 'Fails without change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(3))
+  const decided = go(approveBreaking(inService(), at(3)), { action: 'decide', topic: 'Fails without change', choice: 'keep it', reason: 'a refactor that keeps the output' }, at(4))
   expect(rerunOf(edited(decided))).toBeUndefined()
 })
 
@@ -72,21 +80,22 @@ test('a decide about anything else leaves the rerun on', () => {
   expect(rerunOf(edited(decided))).toMatchObject({ sha: 'snap1' })
 })
 
-test('the refusal names the topic, and a decide with that topic skips the rerun', () => {
+test('the refusal names the topic, and an approved decide with that topic skips the rerun', () => {
   const r = passed(edited(stopSettled(inService(), { how: 'yes' } as any, '09:02', at(3))))
   const refused = act(r, { action: 'advance', to: 'verify' }, '09:04', {}, at(4), false, { pass: true, tests: ['tests/refund.test.ts'], code: ['src/refund.ts'] })
   expect(refused.ok).toBe(false)
   const topic = refused.text.match(/"decide" and the topic "([^"]+)"/)?.[1]
   expect(topic).toBe('fails-without-change')
-  expect(rerunOf(go(refused.run, { action: 'decide', topic: topic!, choice: 'keep it', reason: 'a refactor that keeps the output' }, at(5)))).toBeUndefined()
+  expect(act(refused.run, { action: 'decide', topic: topic!, choice: 'keep it', reason: 'a refactor that keeps the output' }, '09:05', {}, at(5)).ok).toBe(false)
+  expect(rerunOf(go(approveBreaking(refused.run, at(5)), { action: 'decide', topic: topic!, choice: 'keep it', reason: 'a refactor that keeps the output' }, at(6)))).toBeUndefined()
 })
 
 test("a decide in another state does not skip this state's rerun", () => {
   let r = go({ ...emptyRun(), signedOff: true }, PLAN, T0)
-  r = go(r, { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'it is the only place' }, at(1))
+  r = go(approveBreaking(r, at(1)), { action: 'decide', topic: 'fails-without-change', choice: 'keep it', reason: 'it is the only place' }, at(2))
   r = observe(r, { kind: 'look', label: 'Read x', fp: 'x' }, '09:00').run
-  r = go(r, { action: 'advance', to: 'service', evidence: 'found it' }, at(2))
-  r = go(r, { action: 'propose', intent: 'Write RefundService' }, at(3))
+  r = go(r, { action: 'advance', to: 'service', evidence: 'found it' }, at(3))
+  r = go(r, { action: 'propose', intent: 'Write RefundService' }, at(4))
   r = observe(r, { kind: 'look', label: 'Read y', fp: 'y' }, '09:01').run
-  expect(rerunOf(edited(stopSettled(r, { how: 'yes' } as any, '09:02', at(4))))).toMatchObject({ sha: 'snap1' })
+  expect(rerunOf(edited(stopSettled(r, { how: 'yes' } as any, '09:02', at(5))))).toMatchObject({ sha: 'snap1' })
 })

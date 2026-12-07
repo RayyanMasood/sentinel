@@ -31,10 +31,23 @@ async function handle(req, res) {
   // never answers. GETs carry it in the query, since a script tag can't send headers.
   const key = req.method === 'POST' ? req.headers['x-sentinel-token'] : url.searchParams.get('k')
   if (req.headers.host !== host || !same(key, token)) return end(res, 403)
+  if (req.method === 'GET' && url.pathname === '/ping') {
+    res.writeHead(204, { 'cache-control': 'no-store' })
+    return res.end()
+  }
   const file = req.method === 'GET' && FILES[url.pathname]
   if (file) {
     const body = await readFile(file[0]()).catch(() => null)
     if (!body) return end(res, 404)
+    if (url.pathname === '/state.js') {
+      const tag = `"${createHash('sha256').update(body).digest('base64url').slice(0, 16)}"`
+      if (req.headers['if-none-match'] === tag) {
+        res.writeHead(304, { etag: tag, 'cache-control': 'no-cache' })
+        return res.end()
+      }
+      res.writeHead(200, { 'content-type': file[1], 'cache-control': 'no-cache', etag: tag, 'x-content-type-options': 'nosniff' })
+      return res.end(body)
+    }
     res.writeHead(200, { 'content-type': file[1], 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...(url.pathname === '/' && { 'content-security-policy': csp(body) }) })
     return res.end(body)
   }

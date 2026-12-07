@@ -25,7 +25,7 @@ const sleep = ms => new Promise(ok => setTimeout(ok, ms))
 // ---- the open command ----
 
 const post = body => new Promise(done => {
-  const req = request({ host: '127.0.0.1', port: PORT, path: '/open', method: 'POST', timeout: 1000, headers: { 'content-type': 'application/json', 'x-sentinel-hub': '1', 'content-length': Buffer.byteLength(body) } }, res => {
+  const req = request({ host: '127.0.0.1', port: PORT, path: '/open', method: 'POST', timeout: 2500, headers: { 'content-type': 'application/json', 'x-sentinel-hub': '1', 'content-length': Buffer.byteLength(body) } }, res => {
     res.resume()
     done(res.statusCode)
   })
@@ -73,7 +73,10 @@ function hub() {
   const end = (res, code) => { res.writeHead(code); res.end() }
 
   function openBrowser(url) {
-    const openers = OPENER ? [[...JSON.parse(OPENER), url]] : [['cmd', '/c', 'start', '', url], ['open', url], ['xdg-open', url]]
+    const openers = OPENER ? [[...JSON.parse(OPENER), url]]
+      : process.platform === 'win32' ? [['cmd', '/c', 'start', '', url]]
+      : process.platform === 'darwin' ? [['open', url]]
+      : [['xdg-open', url]]
     const next = i => {
       if (i < openers.length) execFile(openers[i][0], openers[i].slice(1), { windowsHide: true, timeout: 10_000 }, err => { if (err) next(i + 1) })
     }
@@ -90,6 +93,7 @@ function hub() {
     try { t = JSON.parse(Buffer.concat(parts).toString('utf8')) } catch { return end(res, 400) }
     const ok = t && Number.isInteger(t.port) && t.port >= 1024 && t.port <= 65535 && /^[0-9a-f]{32}$/.test(String(t.token)) && typeof t.name === 'string' && t.name.trim()
     if (!ok) return end(res, 400)
+    if (!(await alive({ port: t.port, token: t.token }))) return end(res, 403)
     const had = tabs.get(t.port)
     tabs.set(t.port, { port: t.port, token: t.token, name: t.name.trim().slice(0, 80), fails: had ? had.fails : 0 })
     // ponytail: a second session asking in the seconds before the page connects opens a second page. Both work.
@@ -125,10 +129,11 @@ function hub() {
     res.on('close', () => pages.delete(res))
   }
 
-  // A session is there if its helper knows its token. A snapshot not written yet is a 404, which still counts.
+  // A session is there if its helper answers /ping for its token: 204, or 404 from an older helper without /ping. A wrong
+  // token is 403.
   // Each check has its own connection, so a kept one can't answer for a helper that has stopped listening.
   const alive = t => new Promise(done => {
-    const req = get({ agent: false, host: '127.0.0.1', port: t.port, path: `/state.js?k=${t.token}`, timeout: 2000 }, res => {
+    const req = get({ agent: false, host: '127.0.0.1', port: t.port, path: `/ping?k=${t.token}`, timeout: 2000 }, res => {
       res.resume()
       done(res.statusCode !== 403)
     })

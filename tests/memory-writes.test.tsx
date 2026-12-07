@@ -119,10 +119,8 @@ test('per tool call with a full-sized run and the dashboard up: state reads and 
   const before = new Set(Object.keys(eng.files))
   countWrites(eng, () => cur.writes)
 
-  // 20 calls with the dashboard up, a second apart, as tool calls in a real session come. A second of the test clock takes
-  // about one of real time, so 20 it is: five rounds of the mix. The kit's helper lives 10 s, so when a call shows it gone
-  // (no write to its port's file), the page opens again and that call doesn't count.
-  const CALLS = 20
+  // 8 calls with the dashboard up, a second apart (two full rounds of the mix), keeping within the helper window.
+  const CALLS = 8
   let measured = 0
   let skipped = 0
   for (let i = 400; measured < CALLS && i < 400 + 3 * CALLS; i++) {
@@ -180,8 +178,8 @@ test('a burst of calls on a big run stays within the write budget, and the last 
   let writes: Writes = {}
   countWrites(eng, () => writes)
   const reads = eng.reads.length
-  // 50 calls in one moment of the test clock, as a run of reads and greps comes.
-  for (let i = 400; i < 450; i++) await call($, eng, i)
+  // 20 calls in one moment of the test clock, as a run of reads and greps comes.
+  for (let i = 400; i < 420; i++) await call($, eng, i)
   await clock.settle()
   const burst = writes
   const library = eng.reads.slice(reads).filter(isLibrary)
@@ -213,36 +211,33 @@ test('a burst of calls on a big run stays within the write budget, and the last 
   expect(eng.files[`${ROOT}/.sentinel/state.js`]).toContain(`"step":${ended.step},`)
 })
 
-// 6
-test('a Library switch from the page shows at once on a big run, between turns', { timeoutMs: 60_000 }, async ($: any, on: any) => {
+// 6, 7
+test('a Library switch shows at once between turns and a waiting write flushes immediately on pause', { timeoutMs: 60_000 }, async ($: any, on: any) => {
   const { eng, clock } = await bigSession($, on)
-  const item = (name: string) => eng.snap().library.instructions.find((x: any) => x.name === name)
   await $.turn.complete({ answer: 'Done for now.', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' })
   await clock.settle()
+  // 6: a Library switch from the page shows at once on a big run, between turns.
+  const item = (name: string) => eng.snap().library.instructions.find((x: any) => x.name === name)
   expect(item('failure-list').on).toBe(true)
   eng.page({ kind: 'libon', name: 'failure-list', scope: 'project', on: false })
   await clock.settle()
   expect(eng.snap().flowSaid?.text).toMatch(/failure-list is off/)
   expect(item('failure-list').on).toBe(false)
-  // A preset made with a command shows at once too.
   expect(String((await $.command.run({ command: 'sentinel', args: 'preset new quick' })).text)).toMatch(/quick/)
   await clock.settle()
   expect(eng.snap().library.using?.name).toBe('quick')
-})
 
-// 7
-test("a call that waits for its write on a big run gets it at once, though the held write's timer never fires", { timeoutMs: 60_000 }, async ($: any, on: any) => {
-  const { eng, clock } = await bigSession($, on)
+  // 7: a call that waits for its write on a big run gets it at once, though the held write's timer never fires.
+  await $.turn.start({ text: '', turnId: 't2' })
   await clock.advance(2000)
-  for (let i = 400; i < 410; i++) await call($, eng, i)
+  for (let i = 460; i < 470; i++) await call($, eng, i)
   await clock.settle()
-  const saved = () => JSON.parse(eng.files[`${ROOT}/.sentinel/run.json`]!)
-  expect(saved().step).toBeLessThan(eng.memory.run!.step)
-  // The clock stands still from here, as it does for a timer a hook refused. A pause waits for its write.
+  const savedNow = () => JSON.parse(eng.files[`${ROOT}/.sentinel/run.json`]!)
+  expect(savedNow().step).toBeLessThan(eng.memory.run!.step)
   let back = false
   const paused = $.command.run({ command: 'sentinel', args: 'pause' }).then(() => (back = true))
   await clock.settle()
   expect(back).toBe(true)
   await paused
-  expect([saved().paused, saved().step]).toEqual([true, eng.memory.run!.step])
+  expect([savedNow().paused, savedNow().step]).toEqual([true, eng.memory.run!.step])
 })

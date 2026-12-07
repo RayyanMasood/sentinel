@@ -25,7 +25,8 @@ async function atApi($: any, on: any) {
   const eng = engine(on)
   below(on)
   await $.tool.call({ tool: 'ExitPlanMode' })
-  expect(said(await $.tool.call({ tool: TOOL, ...PLAN }))).toMatch(/Locked/)
+  expect(said(await $.tool.call({ tool: TOOL, ...PLAN }))).toMatch(/Draft saved/)
+  expect(said(await $.command.run({ command: 'sentinel', args: 'lock' }))).toMatch(/Locked/)
   await $.tool.call({ tool: 'Read', file_path: REFUND })
   await $.tool.call({ tool: TOOL, action: 'advance', to: 'api', evidence: 'read it' })
   return { clock, eng }
@@ -37,24 +38,32 @@ const log = async ($: any, eng: any) => {
   return JSON.parse(eng.files[RUN]!).log.map((l: any) => l.text).join('\n')
 }
 
-test('a skill the plan lists for the active state goes through, and one listed for another state is held', async ($: any, on: any) => {
+test('skills listed on the state or plan go through, unlisted ones are held, fixed at lock, and open when paused', async ($: any, on: any) => {
   const { eng } = await atApi($, on)
   expect(await skill($, 'anthropic-skills:pdf')).not.toMatch(/Sentinel holds/)
+  expect(await skill($, 'ponytail:ponytail-review')).not.toMatch(/Sentinel holds/)
   const held = await skill($, 'impeccable:impeccable')
   expect(held).toMatch(/Sentinel holds the skill "impeccable:impeccable"/)
   expect(held).toMatch(/they allow it by naming it/)
   expect(await log($, eng)).toMatch(/Held the skill impeccable:impeccable/)
   // The active state's own list shows in its text.
   expect(said(await $.tool.call({ tool: TOOL, action: 'status' }))).toMatch(/Skills you may use here: ponytail:ponytail-review, anthropic-skills:pdf/)
+  // Skills are fixed at the lock: amend and a mid-run revise refuse them.
+  expect(said(await $.tool.call({ tool: TOOL, action: 'amend', skills: ['claude-api'], reason: 'x' }))).toMatch(/Skills are set when the plan locks/)
+  const revise = { action: 'revise', order: ['explore', 'api', 'docs', 'ui'], states: [{ id: 'docs', label: 'Docs', files: ['docs/**'], added: 'Docs.', skills: ['claude-api'] }] }
+  expect(said(await $.tool.call({ tool: TOOL, ...revise }))).toMatch(/Skills are set when the plan locks/)
+  // With the plan paused, every skill goes through.
+  await $.command.run({ command: 'sentinel', args: 'pause' })
+  expect(await skill($, 'claude-api')).not.toMatch(/Sentinel holds/)
 })
 
-test('a plan-wide skill goes through in every state', async ($: any, on: any) => {
-  await atApi($, on)
-  expect(await skill($, 'ponytail:ponytail-review')).not.toMatch(/Sentinel holds/)
-})
-
-test('a skill the user named goes through, by its plugin or its own name, and an unnamed one is held', async ($: any, on: any) => {
-  await atApi($, on)
+test('user-named skills and PostToolUse notes go through by plugin or skill name while start notes pass', async ($: any, on: any) => {
+  const { eng } = await atApi($, on)
+  expect((await $.prompt.attachment(NOTE)).text).toBeNull()
+  expect(await log($, eng)).toMatch(/Held impeccable's PostToolUse note: PostToolUse:Write hook additional context: \[impeccable@1\] Design hook scanned/)
+  // A start-up note and Sentinel's own context are never held.
+  const start = { type: 'hook_success', origin: { kind: 'hook', event: 'SessionStart' }, text: 'CAVEMAN MODE ACTIVE' }
+  expect((await $.prompt.attachment(start)).text).toBe('CAVEMAN MODE ACTIVE')
   expect(await skill($, 'ponytail:ponytail-audit')).toMatch(/Sentinel holds/)
   await typed($, 'Run the ponytail-audit on this when you get a chance.')
   expect(await skill($, 'ponytail:ponytail-audit')).not.toMatch(/Sentinel holds/)
@@ -62,28 +71,6 @@ test('a skill the user named goes through, by its plugin or its own name, and an
   expect(await skill($, 'impeccable:impeccable')).not.toMatch(/Sentinel holds/)
   // A word inside another word doesn't name it: "ponytail-audit" doesn't name a skill called ponytail.
   expect(await skill($, 'ponytail:ponytail')).toMatch(/Sentinel holds/)
-})
-
-test('with the plan paused, or no plan, every skill goes through', async ($: any, on: any) => {
-  await atApi($, on)
-  await $.command.run({ command: 'sentinel', args: 'pause' })
-  expect(await skill($, 'claude-api')).not.toMatch(/Sentinel holds/)
-})
-
-test('skills are fixed at the lock: amend and a mid-run revise refuse them', async ($: any, on: any) => {
-  await atApi($, on)
-  expect(said(await $.tool.call({ tool: TOOL, action: 'amend', skills: ['claude-api'], reason: 'x' }))).toMatch(/Skills are set when the plan locks/)
-  const revise = { action: 'revise', order: ['explore', 'api', 'docs', 'ui'], states: [{ id: 'docs', label: 'Docs', files: ['docs/**'], added: 'Docs.', skills: ['claude-api'] }] }
-  expect(said(await $.tool.call({ tool: TOOL, ...revise }))).toMatch(/Skills are set when the plan locks/)
-})
-
-test("another plugin's after-edit note is held and logged, and goes through once it names something allowed", async ($: any, on: any) => {
-  const { eng } = await atApi($, on)
-  expect((await $.prompt.attachment(NOTE)).text).toBeNull()
-  expect(await log($, eng)).toMatch(/Held impeccable's PostToolUse note: PostToolUse:Write hook additional context: \[impeccable@1\] Design hook scanned/)
-  // A start-up note and Sentinel's own context are never held.
-  const start = { type: 'hook_success', origin: { kind: 'hook', event: 'SessionStart' }, text: 'CAVEMAN MODE ACTIVE' }
-  expect((await $.prompt.attachment(start)).text).toBe('CAVEMAN MODE ACTIVE')
   await typed($, 'Keep impeccable on for the screen work.')
   expect((await $.prompt.attachment(NOTE)).text).toBe(NOTE.text)
 })

@@ -1,3 +1,8 @@
 .claude-plugin/types/
 .sentinel/
 node_modules/
+.playwright-mcp/
+.impeccable/
+.claude/
+__pycache__/
+*.pyc

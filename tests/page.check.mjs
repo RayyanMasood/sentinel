@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { act, emptyRun, keepWorkflow, libraryOn, lockDraft, observe, summarize } from '../hooks/core.ts'
+import { act, emptyRun, globsMeet, keepWorkflow, libraryOn, lockDraft, observe, summarize } from '../hooks/core.ts'
 import { BUILTIN_FLOWS, BUILTINS } from '../hooks/builtins.ts'
 import { parseSystem } from '../hooks/system.ts'
 
@@ -199,7 +199,7 @@ const VARIANTS = {
   usageNoShare: page(midRun, { usage: { windows: [{ name: 'Week', percent: 52 }], plan: { cost: '$0.01' }, steps: {} } }),
   usageNoLimits: page(midRun, { usage: { windows: [], plan: { cost: '$3.10' }, steps: { pay: { cost: '$3.10' } } } }),
   onceDraft: page(act({ ...emptyRun(), signedOff: true, review: true }, { ...plan, states: plan.states.map(s => (s.id === 'perf' ? { ...s, once: true } : s)) }, '', {}, now).run),
-  blocked: page(act(act({ ...emptyRun(), signedOff: true }, plan, '', {}, now).run, { action: 'escalate', kind: 'blocked', reason: 'The Mac build machine is locked. Someone needs to unlock it.' }, '09:30', {}, now).run),
+  blocked: page(act(lockDraft(act({ ...emptyRun(), signedOff: true }, plan, '', {}, now).run, '09:12', now), { action: 'escalate', kind: 'blocked', reason: 'The Mac build machine is locked. Someone needs to unlock it.' }, '09:30', {}, now).run),
   closedDone: page(act(midRun, { action: 'finish', reason: 'Enough for now' }, '09:40', {}, Date.now(), true).run),
   proofNoAdds: page({ ...quotedPlan(asks).run, active: 'done' }),
   noProof: page(act({ ...emptyRun(), signedOff: true }, { action: 'define', title: 'Old', loops: [], states: [{ id: 'a', label: 'a', ref: 'plan.md, step 1' }] }, '09:01').run),
@@ -1961,6 +1961,11 @@ try {
   check(await p.getByRole('button', { name: "It's ready, go on" }).first().isVisible(), 'blocked: the button')
   await p.getByRole('button', { name: "It's ready, go on" }).first().click()
   await sent('the ready press', b => b.kind === 'ready' && typeof b.at === 'number')
+  // The page's glob overlap is a copy of the plugin's, so the two give the same answer on every pair.
+  const PAIRS = [['a**b', 'ab*'], ['a**b', 'ba*'], ['a**b', 'ac*'], ['src/a**b.ts', 'src/ab.ts'], ['src/*.ts', 'src/a*'], ['src/*.ts', 'src/*.js'],
+    ['src/a/**', 'src/b/**'], ['**/*.md', 'docs/**'], ['src', 'src/x.ts'], ['src/pay', 'src/payments/a.ts'], ['*.ts', 'src/*'], ['foo*', 'bar*']]
+  const pageMeets = await p.evaluate(ps => ps.map(([a, b]) => globsMeet(a, b)), PAIRS)
+  check(JSON.stringify(pageMeets) === JSON.stringify(PAIRS.map(([a, b]) => globsMeet(a, b))), `globs: the page and the plugin agree (${JSON.stringify(pageMeets)})`)
   await p.context().close()
 
   // A plan the user closed says so, and how much of it stands unproven.

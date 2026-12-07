@@ -248,3 +248,32 @@ test('a check run Claude starts keeps how long it took', async ($: any, on: any)
   expect(run.calls.at(-1)).toMatchObject({ kind: 'look', label: expect.stringContaining('refund.ts') })
   expect(run.calls.at(-1).ms).toBeUndefined()
 })
+
+test('repeated reads or denied edits in a state with no check still trip the stuck detector and release on progress', () => {
+  const noCheckPlan: PlanInput = {
+    action: 'define', title: 'NoCheck',
+    states: [{ id: 'explore', label: 'Read' }, { id: 'done_next', label: 'Next', check: 'true' }],
+    loops: [],
+  }
+  let r: Run = act({ ...emptyRun(), signedOff: true }, noCheckPlan, '09:00', {}, Date.UTC(2026, 10, 8, 9)).run
+  const notes: string[] = []
+  const go = (o: Parameters<typeof observe>[1]) => {
+    const out = observe(r, o, '09:00')
+    r = out.run
+    if (out.note) notes.push(out.note)
+    return r.calls.at(-1)!
+  }
+  for (let i = 0; i < 8; i++) go({ kind: 'look', label: `Read ${i % 2}`, fp: `same-${i % 2}` })
+  expect(r.traps).toHaveLength(1)
+  expect(r.traps[0]).toMatchObject({ pattern: 'drift' })
+  expect(notes[0]).toMatch(/Stuck: DRIFT/)
+  expect(notes[0]).not.toMatch(/while the check fails/)
+  for (let i = 0; i < 6; i++) go({ kind: 'look', label: `New ${i}`, fp: `new-${i}` })
+  expect(r.traps[0]!.end).toBeDefined()
+
+  // Also test 8 denied edits in a no-check state -> static trap.
+  let r2: Run = act({ ...emptyRun(), signedOff: true }, noCheckPlan, '09:00', {}, Date.UTC(2026, 10, 8, 9)).run
+  for (let i = 0; i < 8; i++) r2 = observe(r2, { kind: 'edit', label: 'Edit other.ts', file: 'other.ts', denied: true }, '09:00').run
+  expect(r2.traps).toHaveLength(1)
+  expect(r2.traps[0]).toMatchObject({ pattern: 'static' })
+})

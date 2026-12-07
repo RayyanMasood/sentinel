@@ -6,9 +6,9 @@ import { execFile, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { test } from 'node:test'
-import { editedSince } from '../hooks/core.ts'
-import { LIMITS, MAP_WORDS, areaOf, changesOf, checkDrawing, dropParts, fingerprint, formatSystem, mergeDrawing, outlineOf, parseMarks, parseSystem, stateReads, treeOf, verifyEvidence, withBase, withProof } from '../hooks/system.ts'
+import { after, test } from 'node:test'
+import { editedSince, globMatch } from '../hooks/core.ts'
+import { LIMITS, MAP_WORDS, areaOf, changesOf, checkDrawing, dropParts, fingerprint, fingerprintMany, formatSystem, mergeDrawing, outlineOf, parseMarks, parseSystem, stateReads, treeOf, verifyEvidence, withBase, withProof } from '../hooks/system.ts'
 
 const MAP = {
   name: 'Studio bookings',
@@ -150,7 +150,7 @@ test('the tree is rebuilt from parent ids, in id order', () => {
 
 // ---- fingerprints, with real git ----
 
-const repo = (files = {}) => {
+const sharedRepo = () => {
   const dir = mkdtempSync(join(tmpdir(), 'sys-fp-'))
   const git = (args, stdin) => new Promise((ok, no) => {
     const p = execFile('git', args, { cwd: dir, maxBuffer: 1e7 }, (e, out) => (e ? no(e) : ok(out)))
@@ -159,11 +159,25 @@ const repo = (files = {}) => {
   const sh = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' })
   sh('init', '-q')
   const write = (path, body) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), body) }
-  Object.entries(files).forEach(([p, b]) => write(p, b))
+  const seed = {
+    't1/src/pay/a.ts': 'one',
+    't2/src/pay/a.ts': 'one',
+    't3/src/pay/a.ts': 'one', 't3/src/pay/b.ts': 'two',
+    't4/src/pay/a.ts': 'one',
+    't5/.gitignore': '*.log\n', 't5/src/pay/a.ts': 'one',
+    't6/src/pay/a.ts': 'one',
+    't7/src/pay/a.ts': 'one', 't7/src/hold.ts': 'two',
+    't8/src/pay/deep/x.ts': 'one', 't8/src/pay/z.ts': 'zero', 't8/src/pay/y.md': 'two', 't8/src/other.ts': 'three',
+    't9/src/a.ts': 'one',
+    'tm/src/pay/a.ts': 'one', 'tm/src/hold.ts': 'two',
+  }
+  Object.entries(seed).forEach(([p, b]) => write(p, b))
   sh('add', '-A')
-  if (Object.keys(files).length) sh('-c', 'user.email=a@b.c', '-c', 'user.name=a', 'commit', '-qm', 'x')
-  return { dir, git, write, rm: p => rmSync(join(dir, p)), mv: (a, b) => renameSync(join(dir, a), join(dir, b)), sh }
+  sh('-c', 'user.email=a@b.c', '-c', 'user.name=a', 'commit', '-qm', 'x')
+  after(() => rmSync(dir, { recursive: true, force: true }))
+  return { dir, git, write, rm: p => rmSync(join(dir, p)), mv: (a, b) => renameSync(join(dir, a), join(dir, b)) }
 }
+const fpRepo = sharedRepo()
 const same = async (r, globs, change) => {
   const before = await fingerprint(globs, r.git)
   await change()
@@ -171,67 +185,92 @@ const same = async (r, globs, change) => {
 }
 
 test('a new file changes the fingerprint, though git has never tracked it', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one' })
-  const [a, b] = await same(r, ['src/pay/**'], () => r.write('src/pay/new.ts', 'x'))
+  const [a, b] = await same(fpRepo, ['t1/src/pay/**'], () => fpRepo.write('t1/src/pay/new.ts', 'x'))
   assert.notEqual(a.hash, b.hash)
   assert.equal(b.files, 2)
 })
 
 test('an edited file changes the fingerprint', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one' })
-  const [a, b] = await same(r, ['src/pay/**'], () => r.write('src/pay/a.ts', 'two'))
+  const [a, b] = await same(fpRepo, ['t2/src/pay/**'], () => fpRepo.write('t2/src/pay/a.ts', 'two'))
   assert.notEqual(a.hash, b.hash)
 })
 
 test('a deleted tracked file changes the fingerprint and does not stop the run', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one', 'src/pay/b.ts': 'two' })
-  const [a, b] = await same(r, ['src/pay/**'], () => r.rm('src/pay/b.ts'))
+  const [a, b] = await same(fpRepo, ['t3/src/pay/**'], () => fpRepo.rm('t3/src/pay/b.ts'))
   assert.notEqual(a.hash, b.hash)
   assert.equal(b.files, 1)
 })
 
 test('a renamed file changes the fingerprint', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one' })
-  const [a, b] = await same(r, ['src/pay/**'], () => r.mv('src/pay/a.ts', 'src/pay/b.ts'))
+  const [a, b] = await same(fpRepo, ['t4/src/pay/**'], () => fpRepo.mv('t4/src/pay/a.ts', 't4/src/pay/b.ts'))
   assert.notEqual(a.hash, b.hash)
 })
 
 test('an ignored file does not change the fingerprint', async () => {
-  const r = repo({ '.gitignore': '*.log\n', 'src/pay/a.ts': 'one' })
-  const [a, b] = await same(r, ['src/pay/**'], () => r.write('src/pay/debug.log', 'noise'))
+  const [a, b] = await same(fpRepo, ['t5/src/pay/**'], () => fpRepo.write('t5/src/pay/debug.log', 'noise'))
   assert.equal(a.hash, b.hash)
 })
 
 test('the same files give the same fingerprint', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one' })
-  const a = await fingerprint(['src/pay/**'], r.git)
-  const b = await fingerprint(['src/pay/**'], r.git)
+  const a = await fingerprint(['t6/src/pay/**'], fpRepo.git)
+  const b = await fingerprint(['t6/src/pay/**'], fpRepo.git)
   assert.deepEqual(a, b)
 })
 
 test('a change in one part leaves another part alone', async () => {
-  const r = repo({ 'src/pay/a.ts': 'one', 'src/hold.ts': 'two' })
-  const before = await fingerprint(['src/hold.ts'], r.git)
-  r.write('src/pay/a.ts', 'changed')
-  assert.deepEqual(await fingerprint(['src/hold.ts'], r.git), before)
+  const before = await fingerprint(['t7/src/hold.ts'], fpRepo.git)
+  fpRepo.write('t7/src/pay/a.ts', 'changed')
+  assert.deepEqual(await fingerprint(['t7/src/hold.ts'], fpRepo.git), before)
 })
 
 test('a glob reaches nested files and a plain folder reaches everything under it', async () => {
-  const r = repo({ 'src/pay/deep/x.ts': 'one', 'src/pay/z.ts': 'zero', 'src/pay/y.md': 'two', 'src/other.ts': 'three' })
   // ** also matches no folder at all, which a plain pathspec doesn't.
-  assert.equal((await fingerprint(['src/pay/**/*.ts'], r.git)).files, 2)
-  assert.equal((await fingerprint(['src/pay'], r.git)).files, 3)
-  assert.equal((await fingerprint(['src/pay/y.md', 'src/other.ts'], r.git)).files, 2)
+  assert.equal((await fingerprint(['t8/src/pay/**/*.ts'], fpRepo.git)).files, 2)
+  assert.equal((await fingerprint(['t8/src/pay'], fpRepo.git)).files, 3)
+  assert.equal((await fingerprint(['t8/src/pay/y.md', 't8/src/other.ts'], fpRepo.git)).files, 2)
 })
 
 test('a part with no globs has no fingerprint, and globs that match nothing yet have a baseline', async () => {
-  const r = repo({ 'src/a.ts': 'one' })
-  assert.deepEqual(await fingerprint(undefined, r.git), { none: 'no files' })
-  assert.deepEqual(await fingerprint([], r.git), { none: 'no files' })
-  const empty = await fingerprint(['src/new/**'], r.git)
+  assert.deepEqual(await fingerprint(undefined, fpRepo.git), { none: 'no files' })
+  assert.deepEqual(await fingerprint([], fpRepo.git), { none: 'no files' })
+  const empty = await fingerprint(['t9/src/new/**'], fpRepo.git)
   assert.equal(empty.files, 0)
-  r.write('src/new/a.ts', 'x')
-  assert.notEqual((await fingerprint(['src/new/**'], r.git)).hash, empty.hash)
+  fpRepo.write('t9/src/new/a.ts', 'x')
+  assert.notEqual((await fingerprint(['t9/src/new/**'], fpRepo.git)).hash, empty.hash)
+})
+
+test('fingerprint skips 160000 submodule gitlinks and survives hash-object errors', async () => {
+  const mockGit = async args => {
+    if (args.includes('ls-files') && args.includes('-co')) return 'vendor/sub\nsrc/a.ts\n'
+    if (args.includes('ls-files') && args.includes('-d')) return ''
+    if (args.includes('ls-files') && args.includes('-s')) return '160000 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 0\tvendor/sub\n100644 cafebabecafebabecafebabecafebabecafebabe 0\tsrc/a.ts\n'
+    if (args[0] === 'hash-object') return '1111111111111111111111111111111111111111\n'
+    return ''
+  }
+  const fp = await fingerprint(['**'], mockGit)
+  assert.equal(fp.files, 1)
+  const badHashGit = async args => {
+    if (args[0] === 'hash-object') throw new Error('unable to hash')
+    return mockGit(args)
+  }
+  assert.deepEqual(await fingerprint(['**'], badHashGit), { none: 'no git' })
+})
+
+test('fingerprintMany matches fingerprint across multiple parts in one hash-object call', async () => {
+  let hashCalls = 0
+  const countingGit = (args, stdin) => {
+    if (args[0] === 'hash-object') hashCalls++
+    return fpRepo.git(args, stdin)
+  }
+  const many = await fingerprintMany([
+    { id: 'pay', globs: ['tm/src/pay/**'] },
+    { id: 'hold', globs: ['tm/src/hold.ts'] },
+    { id: 'none' },
+  ], countingGit, globMatch)
+  assert.equal(hashCalls, 1)
+  assert.deepEqual(many.pay, await fingerprint(['tm/src/pay/**'], fpRepo.git))
+  assert.deepEqual(many.hold, await fingerprint(['tm/src/hold.ts'], fpRepo.git))
+  assert.deepEqual(many.none, { none: 'no files' })
 })
 
 test('a folder that is not a git repo says so instead of throwing', async () => {

@@ -104,7 +104,11 @@ const zero = () => Object.fromEntries(NAMES.map(n => [n, 0])) as MapCounts
 // The parts that are counted: ones with nothing inside them, not outside the project, not dropped.
 function counted(map: SystemMap, statuses: Record<string, PartStatus>, under?: string): SysPart[] {
   const kids = new Map<string | undefined, SysPart[]>()
-  for (const p of map.parts) kids.set(p.parent, [...(kids.get(p.parent) ?? []), p])
+  for (const p of map.parts) {
+    const list = kids.get(p.parent)
+    if (list) list.push(p)
+    else kids.set(p.parent, [p])
+  }
   const leaves = (p: SysPart): SysPart[] => (kids.get(p.id) ?? []).flatMap(leaves).concat(kids.has(p.id) ? [] : [p])
   const roots = under === undefined ? (kids.get(undefined) ?? []) : map.parts.filter(p => p.id === under)
   return roots.flatMap(leaves).filter(p => {

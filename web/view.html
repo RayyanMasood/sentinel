@@ -1716,7 +1716,12 @@ const store = {
 // In the project tabs the bar holds the bell, the notifications and the theme, and shows this page's status on its tab. Only the
 // hub may hold this page in a frame (serve.mjs says so), so what goes to the parent goes there.
 const framed = parent !== window
-const toBar = m => { if (framed) parent.postMessage(m, '*') }
+let hubOrigin = '', pendingBars = []
+const toBar = m => {
+  if (!framed) return
+  if (hubOrigin) parent.postMessage(m, hubOrigin)
+  else if (pendingBars.length < 20) pendingBars.push(m)
+}
 
 // Dark or light follows the system until the button picks one; the pick is remembered on this computer.
 const root = document.documentElement, sysDark = matchMedia('(prefers-color-scheme: dark)')
@@ -1731,7 +1736,12 @@ $('themeBtn').onclick = () => { root.dataset.theme = isDark() ? 'light' : 'dark'
 sysDark.onchange = () => { if (!store.get('theme')) delete root.dataset.theme; modeLabel() }
 modeLabel()
 if (framed) addEventListener('message', e => {
-  if (e.source !== parent || !['light', 'dark'].includes(e.data?.theme)) return
+  if (e.source !== parent || !/^http:\/\/127\.0\.0\.1:\d+$/.test(e.origin)) return
+  if (!hubOrigin) {
+    hubOrigin = e.origin
+    while (pendingBars.length) parent.postMessage(pendingBars.shift(), hubOrigin)
+  }
+  if (!['light', 'dark'].includes(e.data?.theme)) return
   root.dataset.theme = e.data.theme
   modeLabel()
 })
@@ -1765,7 +1775,7 @@ let last = '', lastAt = 0, changedAt = 0, savedAt = 0
 // Opened through Sentinel's helper, the page carries the session's token and can send answers. Opened as a file, it
 // shows what needs you and the answers go in the chat. Three failed reads in a row mean the session is gone.
 const KEY = new URLSearchParams(location.search).get('k')
-let fails = 0
+let fails = 0, lastEtag = '', polling = false
 const online = () => !!KEY && fails < 3
 window.__sentinel = next => {
   savedAt = next.savedAt || 0
@@ -1776,12 +1786,43 @@ window.__sentinel = next => {
   last = key
   render(next)
 }
+const pollOk = () => {
+  if (fails >= 3 && vm) { fails = 0; slipShown = null; pass(); slip() }
+  fails = 0
+}
+const pollErr = () => {
+  if (++fails === 3 && vm) { slipShown = null; pass(); slip() }
+}
 function poll() {
-  const s = document.createElement('script')
-  s.src = 'state.js?t=' + Date.now() + (KEY ? '&k=' + encodeURIComponent(KEY) : '')
-  s.onload = () => { s.remove(); if (fails >= 3 && vm) { fails = 0; slipShown = null; pass(); slip() } fails = 0 }
-  s.onerror = () => { s.remove(); if (++fails === 3 && vm) { slipShown = null; pass(); slip() } }
-  document.head.appendChild(s)
+  if (!KEY) {
+    const s = document.createElement('script')
+    s.src = 'state.js?t=' + Date.now()
+    s.onload = () => { s.remove(); pollOk() }
+    s.onerror = () => { s.remove(); pollErr() }
+    document.head.appendChild(s)
+    return
+  }
+  if (polling) return
+  polling = true
+  // A request that never answers would hold `polling` for good, so it gives up after 5 s and the next tick asks again.
+  fetch('state.js?k=' + encodeURIComponent(KEY), { cache: 'no-store', signal: AbortSignal.timeout(5000), headers: lastEtag ? { 'if-none-match': lastEtag } : {} })
+    .then(res => {
+      if (res.status === 304) { lastAt = Date.now(); pollOk(); return }
+      if (!res.ok) throw new Error(String(res.status))
+      const etag = res.headers.get('etag') || ''
+      return res.text().then(txt => {
+        const i = txt.indexOf('('), j = txt.lastIndexOf(')')
+        if (i >= 0 && j > i) {
+          const snap = JSON.parse(txt.slice(i + 1, j))
+          // Kept only once the snapshot parsed, so a half-written one is fetched whole next time.
+          lastEtag = etag
+          window.__sentinel(snap)
+        }
+        pollOk()
+      })
+    })
+    .catch(pollErr)
+    .finally(() => { polling = false })
 }
 setInterval(poll, 1000)
 setInterval(freshness, 1000)
@@ -3686,7 +3727,7 @@ function taskPage(s, i, T) {
     now: {
       ask: 'Claude stopped here to ask you something. It waits for your answer.',
       wait: vm.waiting?.kind === 'before' ? 'Waiting for your OK before it starts.' : 'Waiting for your review. Claude goes on when you approve it.',
-      blocked: `Needs you: ${vm.blocked?.what}`,
+      blocked: `Needs you: ${esc(vm.blocked?.what ?? '')}`,
       stuck: `Stuck: the model is ${PATTERN[vm.trap?.pattern] ?? 'making no progress'}. Sentinel is waiting on you.`,
       paused: 'Paused. Edits and questions go unchecked until you resume.',
     }[kind] ?? `In progress. ${plural(vm.visitCalls, 'tool call')} so far.`,
@@ -3874,7 +3915,61 @@ function globMatch(glob, path) {
   }
   return new RegExp(`^${re}$`, 'i').test(path)
 }
-const globsMeet = (a, b) => globMatch(a, b) || globMatch(b, a)
+function segMeet(p, q) {
+  const seen = new Map()
+  const go = (i, j) => {
+    const k = i * (q.length + 1) + j
+    if (seen.has(k)) return seen.get(k)
+    let ok = false
+    if (i === p.length && j === q.length) ok = true
+    else if (p[i] === '*' && q[j] === '*') ok = go(i + 1, j) || go(i, j + 1)
+    else if (p[i] === '*') ok = go(i + 1, j) || (j < q.length && go(i, j + 1))
+    else if (q[j] === '*') ok = go(i, j + 1) || (i < p.length && go(i + 1, j))
+    else ok = i < p.length && j < q.length && (p[i] === '?' || q[j] === '?' || p[i] === q[j]) && go(i + 1, j + 1)
+    seen.set(k, ok)
+    return ok
+  }
+  return go(0, 0)
+}
+function segsMeet(A, B) {
+  const seen = new Map()
+  const go = (i, j) => {
+    const k = i * (B.length + 1) + j
+    if (seen.has(k)) return seen.get(k)
+    let ok = false
+    if (i === A.length && j === B.length) ok = true
+    else if (A[i] === '**' && B[j] === '**') ok = go(i + 1, j) || go(i, j + 1)
+    else if (A[i] === '**') ok = go(i + 1, j) || (j < B.length && go(i, j + 1))
+    else if (B[j] === '**') ok = go(i, j + 1) || (i < A.length && go(i + 1, j))
+    else ok = i < A.length && j < B.length && segMeet(A[i], B[j]) && go(i + 1, j + 1)
+    seen.set(k, ok)
+    return ok
+  }
+  return go(0, 0)
+}
+function globVariants(g) {
+  const n = g.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase()
+  if (!n) return [[]]
+  if (!/[*?]/.test(n)) { const s = n.split('/'); return [s, [...s, '**']] }
+  const segs = n.split('/')
+  const out = []
+  // A ** inside a segment, as in a**b, also matches within one segment: ab, axb.
+  const inline = segs.some(s => s.includes('**') && s !== '**')
+  const flat = inline ? segs.map(s => (s === '**' ? s : s.replace(/\*{2,}/g, '*'))).filter((s, k, all) => s !== '**' || all[k - 1] !== '**') : []
+  for (const s of segs) {
+    if (!s.includes('**') || s === '**') { if (s !== '**' || out.at(-1) !== '**') out.push(s) }
+    else {
+      const parts = s.split('**')
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0) { if (out.at(-1) !== '**') out.push('**') }
+        const edge = (i > 0 ? '*' : '') + parts[i] + (i < parts.length - 1 ? '*' : '')
+        if (edge) out.push(edge)
+      }
+    }
+  }
+  return inline ? [out, flat] : [out]
+}
+const globsMeet = (a, b) => globMatch(a, b) || globMatch(b, a) || globVariants(a).some(va => globVariants(b).some(vb => segsMeet(va, vb)))
 
 // The flow's states with the placeholders filled in, as Sentinel fills them: from the state it goes beside, or from the
 // whole plan at the start or the end, where {{state.id}} is empty in a check and a dangling "--" goes.
@@ -5023,7 +5118,7 @@ function renderIns() {
       <div class="im"><b>${esc(i.title ?? i.name)}</b>${i.title ? `<span class="id">${esc(i.name)}</span>` : ''}<p>${esc(i.description ?? i.text)}</p>
         ${i.files?.length ? `<p class="files">Only states that edit ${esc(i.files.join(' '))}</p>` : ''}
         ${by ? `<p class="diff">${on ? 'On' : 'Off'} here, from ${esc(LNAME(by))}</p>` : ''}</div>
-      <div class="meta">${kindCell(i)}${i.trusted === false ? '<span class="tag off">Not trusted</span>' : costCell(i)}<span class="tag sm">${SCOPE[i.scope]}</span></div>
+      <div class="meta">${kindCell(i)}${i.trusted === false ? '<span class="tag off">Not trusted</span>' : costCell(i)}<span class="tag sm">${esc(SCOPE[i.scope] ?? i.scope ?? '')}</span></div>
     </div>`
   }
   put($('ilist'), MOMENTS.map(mo => {
@@ -5049,7 +5144,7 @@ function renderIdet(i, on, sw) {
   put($('idet'), `<div class="ph"><h2>${esc(i.title ?? i.name)}</h2><span class="sp"></span><label class="ck sw"><input type="checkbox" data-sw="${name}"${on[i.name] ? ' checked' : ''}${i.trusted === false || !live ? ' disabled' : ''} aria-label="On"></label></div>
     <div class="pb">
       ${i.trusted === false ? `<div class="callout">${icon('warn')}<div><p><b>Off until you trust it.</b> Sentinel didn't save this file on this computer, or it changed since. Read what it tells Claude, then trust it.</p>${live ? '<button type="button" class="btn sm" data-act="libtrust" style="margin-top: 8px">Trust it</button>' : ''}</div></div>` : ''}
-      <div class="tags"><span class="tag sm">${SCOPE[i.scope]}</span><span class="tag sm">${mo.name}</span>${i.files?.length ? `<span class="tag sm">${esc(i.files.join(' '))}</span>` : ''}${i.weights?.length ? `<span class="tag sm">In ${and(i.weights.map(cap))}</span>` : ''}</div>
+      <div class="tags"><span class="tag sm">${esc(SCOPE[i.scope] ?? i.scope ?? '')}</span><span class="tag sm">${mo.name}</span>${i.files?.length ? `<span class="tag sm">${esc(i.files.join(' '))}</span>` : ''}${i.weights?.length ? `<span class="tag sm">In ${and(i.weights.map(cap))}</span>` : ''}</div>
       ${i.description && i.title === undefined ? `<p style="color: var(--ink-2)">${esc(i.description)}</p>` : ''}
       <p class="ph-k">${told ? 'What Claude is told' : 'What Sentinel does'}</p><p class="body">${esc(i.text)}</p>
       ${i.needs ? `<p class="hint" style="margin-top: 6px">Needs ${esc(i.needs.replace(/^./, c => c.toLowerCase()))}</p>` : ''}
@@ -5062,7 +5157,7 @@ function renderIdet(i, on, sw) {
       <div class="acts0">${insDel === insKey(i) ? `<p>Delete ${code(i.file)}?</p><button type="button" class="btn sm" data-act="insdelyes">Delete</button><button type="button" class="btn sm ghost" data-act="insdelno">Keep it</button>`
         : i.scope === 'built-in' ? (told ? '<button type="button" class="btn sm" data-act="inscopy">Copy and edit</button>' : '')
         : `<button type="button" class="btn sm" data-act="insedit">Edit</button><button type="button" class="btn sm" data-act="insdup">Copy</button>${live ? '<button type="button" class="btn sm ghost" data-act="insdel">Delete</button>' : ''}`}
-        ${reset && live ? `<button type="button" class="btn sm ghost" data-act="libreset">${reset}</button>` : ''}</div>
+        ${reset && live ? `<button type="button" class="btn sm ghost" data-act="libreset">${esc(reset)}</button>` : ''}</div>
     </div>`)
 }
 
@@ -5082,11 +5177,11 @@ function renderFlows() {
   if (!all.some(f => flowKey(f) === flowSel)) flowSel = all[0] ? flowKey(all[0]) : ''
   const rule = f => !f.when ? '<span class="quiet">None</span>' : f.trusted === false ? '<span class="tag off">Off until you check it</span>' : m.on[f.name] ? '<span class="tag on">On</span>' : '<span class="tag off">Off</span>'
   put($('ftBody'), fl.map(f => `<tr data-flow="${esc(flowKey(f))}" tabindex="0" aria-selected="${flowKey(f) === flowSel}"><td class="swc"><label class="ck sw" data-stop><input type="checkbox" data-sw="${esc(f.name)}"${m.on[f.name] ? ' checked' : ''}${f.trusted === false || !live ? ' disabled' : ''} aria-label="${esc(f.name)} on"></label></td>`
-    + `<td class="nm">${esc(f.name)}</td><td class="what">${esc(f.description ?? '')}</td><td class="adds">${ruleHtml(f.when)}</td><td class="n">${f.states.length}</td><td>${SCOPE[f.scope]}</td><td>${rule(f)}</td></tr>`).join('')
+    + `<td class="nm">${esc(f.name)}</td><td class="what">${esc(f.description ?? '')}</td><td class="adds">${ruleHtml(f.when)}</td><td class="n">${f.states.length}</td><td>${esc(SCOPE[f.scope] ?? f.scope ?? '')}</td><td>${rule(f)}</td></tr>`).join('')
     || `<tr><td colspan="7" class="quiet">${all.length ? 'No flow matches.' : 'No flows yet. Ask Claude for one, or make one with New flow.'}</td></tr>`)
   const f = all.find(x => flowKey(x) === flowSel), own = f && f.scope !== 'built-in'
   put($('fdet'), !f ? '<div class="pb"><p class="quiet">Pick a flow to see its states.</p></div>'
-    : `<div class="ph"><h2>${esc(f.name)}</h2><span class="tag">${SCOPE[f.scope]}</span><span class="sp"></span><button type="button" class="btn sm" data-act="${own ? 'edit' : 'dup'}">${own ? 'Edit' : 'Copy and edit'}</button></div>
+    : `<div class="ph"><h2>${esc(f.name)}</h2><span class="tag">${esc(SCOPE[f.scope] ?? f.scope ?? '')}</span><span class="sp"></span><button type="button" class="btn sm" data-act="${own ? 'edit' : 'dup'}">${own ? 'Edit' : 'Copy and edit'}</button></div>
     <div class="pb">
       ${f.description ? `<p style="color: var(--ink-2)">${esc(f.description)}</p>` : ''}
       ${f.when && f.trusted === false ? `<div class="callout" style="margin-top: 14px">${icon('warn')}<div><p><b>Its rule is off.</b> Sentinel didn't save this file on this computer, or it changed since, so the rule won't add it to plans until you read the checks below and trust it.</p>${live ? '<button type="button" class="btn sm" data-act="libtrust" style="margin-top: 8px">Trust it</button>' : ''}</div></div>` : ''}

@@ -1,6 +1,6 @@
 {
   "name": "sentinel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Holds Claude to a signed-off plan as a state machine, detects when it is stuck, and shows the plan live in a pane and in the browser.",
   "types": "./types/index.d.ts",
   "author": {

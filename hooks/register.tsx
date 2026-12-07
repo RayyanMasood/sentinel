@@ -1,11 +1,11 @@
 import { atom, read, update } from 'claude-code'
 import type { Args, EngineInterface, Next, Register, ToolCallResult } from 'claude-code'
 import type { PlanSetting, PresetPick, Change, Checking, Depth, Drift, DriftFacts, FlowDef, Fingerprint, InstructionAt, InstructionDef, LibraryItem, LibraryScope, LibraryView, PresetView, MapLook, Marks, PlanLibrary, Run, Source, StateDef, Switches, SystemMap, Trap, View, Weight, Watch } from '../types'
-import { areaOf, changesOf, driftOf, dropParts, envLeads, fingerprint, formatSystem, mergeDrawing, outlineOf, parseMarks, parsePlans, parseSystem, partsInside, unmappedFolders, verifyEvidence, withBase, withDrawn, withoutFine, withPlan, withProof, type Git } from './system'
+import { areaOf, changesOf, driftOf, dropParts, envLeads, fingerprintMany, formatSystem, mergeDrawing, outlineOf, parseMarks, parsePlans, parseSystem, partsInside, unmappedFolders, verifyEvidence, withBase, withDrawn, withoutFine, withPlan, withProof, type Git } from './system'
 import { BUILTINS, BUILTIN_FLOWS, WEIGHTS } from './builtins'
 import { WEEKLY, keptPrices, parsePrices, perPoint, watch } from './usage'
 import {
-  AUTO_CAP, RETRIES, VIEWS, COMMANDS, helpText, blockedOn, act, addSpend, addUsage, autoContinue, besideNote, briefRefusal, emptyRun, failSig, fnv, forwardCheck, forwardState, freshCount, healthWord, heard, isLive, isUnfinished, laneCall, handsFree, capOf, HANDS_FREE, laneDone, lockDraft, memberByAgent, memberByFile, memberFail, memberIn,
+  K, AUTO_CAP, RETRIES, VIEWS, COMMANDS, helpText, blockedOn, act, addSpend, addUsage, autoContinue, besideNote, briefRefusal, emptyRun, failSig, fnv, forwardCheck, forwardState, freshCount, healthWord, heard, isLive, isUnfinished, laneCall, handsFree, capOf, HANDS_FREE, laneDone, lockDraft, memberByAgent, memberByFile, memberFail, memberIn,
   memberOff, knownPass, observe, revised, openTrap, recordStart, sameText, sweepChecks, untestedNote, lineNote, PARALLEL_DRAFT, touched, visitOf, startCheck, clocked, startMember, stopClock, outOfScope, priorChecks, relInput, relPath, sameCommand, stateOf, summarize,
   answered as settled, lastLines, withTail, fixChecks, fixOf, notYet, sweptPass, pendingOf, tailOf, waitOf, waitingOn, addFlow, dropFlow, flowOf, ruleText, withRules, type Acted, type Observed, type PlanInput, type Proofs, type Where,
   instructionOf, libraryOn, withWeight, librarySection, toldHere, mapHere, dropStates, addsMidRun, keepAdded, sourceText,
@@ -69,6 +69,20 @@ const EDITS = new Set(['Edit', 'Write', 'NotebookEdit'])
 // Bookkeeping tools: they neither move the work nor stall it.
 const NEUTRAL = new Set(['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskOutput', 'TaskStop', 'ToolSearch', 'EnterPlanMode'])
 
+const SHELLS = new Set(['Bash', 'PowerShell'])
+// A path inside a .sentinel folder, the project's or the one in the home folder.
+const IN_SENTINEL = /(?:^|[\\/])\.sentinel(?:[\\/]|$)/i
+// Defense-in-depth guard blocking obvious shell writes, deletes, and redirects targeting .sentinel/.
+function mutatesSentinel(cmd: string): boolean {
+  if (!/\.sentinel(?=[/\\'"\s`]|$)/i.test(cmd)) return false
+  if (/(?:^|[^<&])>{1,2}\s*[^\n]*\.sentinel/i.test(cmd) || /\btee\b[^\n]*\.sentinel/i.test(cmd)) return true
+  if (/\b(?:rm|mv|cp|dd|truncate|chmod|chown|ln|install|touch|mkdir|rmdir|unlink|shred|patch)\b/i.test(cmd)) return true
+  if (/\b(?:sed|perl)\b[^\n|;]*-i/i.test(cmd)) return true
+  if (/\b(?:Set-Content|Add-Content|Out-File|Remove-Item|Move-Item|Copy-Item|Clear-Content|Rename-Item|New-Item|del|erase)\b/i.test(cmd)) return true
+  if (/\b(?:node|python3?|ruby|pwsh|powershell)\b/i.test(cmd) && /(?:writeFile|appendFile|rmSync|rmdirSync|unlinkSync|renameSync|copyFile|open\s*\([^)]*['"][wa]|unlink|rmtree|shutil|os\.remove|os\.rename|Path\([^)]*\)\.write_)/i.test(cmd)) return true
+  return false
+}
+
 const now = () => new Date().toTimeString().slice(0, 5)
 
 // The engine passes the model only the first 4096 characters of a tool's description.
@@ -105,73 +119,73 @@ export const SCHEMA = {
   type: 'object',
   properties: {
     action: { type: 'string', enum: ['define', 'revise', 'advance', 'brief', 'propose', 'skip', 'finish', 'amend', 'decide', 'escalate', 'map', 'status', 'flow', 'library'] },
-    command: { type: 'string', description: 'library: a Library command, as the user would type it after /sentinel: on <name>, off <name>, weight light|standard|thorough (add preset or everywhere after these for the preset in use or every project), preset <name>|none|new <name>|move <name>, mcp add|drop <server>, flow discard. library, preset or mcp alone lists, with no quote.' },
-    quote: { type: 'string', description: "library, and define with a preset that loosens the rules: the words in the user's last message that ask for the change, copied exactly. They name what changes, and the place when it's the preset or every project. Trust, saving a flow and deleting a preset stay theirs: ask them to type the command." },
-    preset: { type: 'string', description: 'define: a preset on this computer that fits the plan better than the one in use, or none. Sentinel points the project at it, as /sentinel preset does, and builds the plan on it. Give "reason"; one that turns rules off or lightens the weight needs "quote".' },
-    order: { type: 'array', items: { type: 'string' }, description: 'revise: every state id of the plan, in order. While a plan runs, revise only adds states: send the new ones whole in states, placed after the active state in order.' },
-    title: { type: 'string', description: 'define: the plan name' },
+    command: { type: 'string', description: 'library: command after /sentinel (on|off <name>, weight light|standard|thorough, preset <name>|none|new|move, mcp add|drop <server>, flow discard, plus preset|everywhere); or library|preset|mcp to list' },
+    quote: { type: 'string', description: "library, or define with a loosening preset: exact words from user's last message naming the change (and preset/everywhere if scoped)" },
+    preset: { type: 'string', description: 'define: preset name or none; needs reason (or quote if loosening)' },
+    order: { type: 'array', items: { type: 'string' }, description: 'revise: all state ids in order (while live, only adds states after active)' },
+    title: { type: 'string', description: 'define: plan name' },
     states: {
       type: 'array',
-      description: 'define: the states in order. revise: only the states that change or are new, each sent whole. flow: its states, in order; {{state.id}}, {{state.label}}, {{state.files}} and {{plan.title}} fill in from where the user adds it',
+      description: 'define/revise/flow states in order; flow tags: {{state.id}}, {{state.label}}, {{state.files}}, {{plan.title}}',
       items: {
         type: 'object',
         properties: {
           id: { type: 'string' },
           label: { type: 'string' },
-          check: { type: 'string', description: 'shell command; exit 0 means the state is done' },
-          files: { type: 'array', items: { type: 'string' }, description: 'globs this state may edit' },
-          parts: { type: 'array', items: { type: 'string' }, description: "the ids of the system map's parts this state builds, parts with nothing inside them. Sentinel records where they stand when the state starts and what its check proves." },
-          skills: { type: 'array', items: { type: 'string' }, description: 'skills this state calls, as the Skill tool names them (plugin:skill). Fixed when the plan locks.' },
-          workflow: { type: 'object', description: "only when the Library's workflows switch is on: { agents, model, why } for a step whose reading, judging or measuring splits into many independent parts, takes more than about an hour, and needs no part's result for another. The step lists no files and only reads. model: haiku, sonnet, opus or fable, the dearest its agents may run on. The user approves it on the draft, with a cost estimate. Fixed when the plan locks.", properties: { agents: { type: 'number' }, model: { type: 'string' }, why: { type: 'string' } } },
-          ref: { type: 'string', description: 'where this state is described (doc section, plan step)' },
-          asked: { type: 'array', items: { type: 'string' }, description: `where this state came from: short quotes copied word for word from the plan the user approved or their typed messages, at least 5 words each or a whole message. Sentinel compares them and refuses any that aren't there. Words from a part marked out of scope don't count.` },
-          added: { type: 'string', description: 'in place of asked, when nothing the user approved or typed asks for this state: your reason, in a sentence. The state shows as your addition. Added while a plan runs, it goes in and finishes, unless its files can reach the breaking list: then it asks the user when it starts.' },
-          evidence: { type: 'string', description: 'states before start: what shows it is done' },
-          group: { type: 'string', description: 'the group this state is shown under; a/b for b inside a' },
-          title: { type: 'string', description: 'a plain name for the task page, under 8 words' },
-          problem: { type: 'string', description: 'what is wrong or needed, in one or two plain sentences for the task page' },
-          approach: { type: 'string', description: 'what you will do about it, in one or two plain sentences for the task page' },
-          once: { type: 'boolean', description: "true for a check that holds only at this moment, such as one tied to a branch, a machine being online or a temp file. It runs at this state's advance and not again at the end. Prefer a check that stays true: the user sees this mark on the draft." },
-          wait: { type: 'string', enum: ['before', 'after'], description: "the user's OK: before you start the state (you propose first), or after it is done (they review it)" },
-          needs: { type: 'array', items: { type: 'string' }, description: 'the ids of the states this one builds on; leave it out to need the state listed before it' },
+          check: { type: 'string', description: 'shell command; exit 0 means done' },
+          files: { type: 'array', items: { type: 'string' }, description: 'editable globs' },
+          parts: { type: 'array', items: { type: 'string' }, description: 'leaf system map part ids this state builds' },
+          skills: { type: 'array', items: { type: 'string' }, description: 'skills this state calls (plugin:skill); fixed at lock' },
+          workflow: { type: 'object', description: 'with workflows switch on: { agents, model, why } for read-only parallel fan-out; step lists no files; fixed at lock', properties: { agents: { type: 'number' }, model: { type: 'string' }, why: { type: 'string' } } },
+          ref: { type: 'string', description: 'reference (doc section or plan step)' },
+          asked: { type: 'array', items: { type: 'string' }, description: 'exact quotes (>=5 words or whole message) from approved plan or user messages' },
+          added: { type: 'string', description: 'one-sentence reason if no quote asks for this state' },
+          evidence: { type: 'string', description: 'prior done states: proof it is done' },
+          group: { type: 'string', description: 'group path (e.g. a/b)' },
+          title: { type: 'string', description: 'plain task title (<8 words)' },
+          problem: { type: 'string', description: 'plain summary of problem (1-2 sentences)' },
+          approach: { type: 'string', description: 'plain summary of approach (1-2 sentences)' },
+          once: { type: 'boolean', description: 'run check at advance only, not at final checks' },
+          wait: { type: 'string', enum: ['before', 'after'], description: 'user OK before starting or after finishing' },
+          needs: { type: 'array', items: { type: 'string' }, description: 'dependency state ids (defaults to previous state)' },
         },
         required: ['id', 'label'],
       },
     },
-    start: { type: 'string', description: 'define: the first unfinished state, when part of the plan is already done' },
-    name: { type: 'string', description: 'flow: its name, in lowercase letters, digits and -' },
-    description: { type: 'string', description: 'flow: one line on what it is for' },
+    start: { type: 'string', description: 'define: first unfinished state id' },
+    name: { type: 'string', description: 'flow: lowercase id ([a-z0-9-])' },
+    description: { type: 'string', description: 'flow: one-line summary' },
     when: {
       type: 'object',
-      description: 'flow: only when the user wants it added to every new plan by itself: at the start or end, or before or after the states that edit these files (no files: every state)',
+      description: 'flow: auto-insert rule',
       properties: { at: { type: 'string', enum: ['start', 'end', 'before', 'after'] }, files: { type: 'array', items: { type: 'string' } } },
       required: ['at'],
     },
-    source: { type: 'string', description: 'define: where the plan is written' },
-    skills: { type: 'array', items: { type: 'string' }, description: 'define: skills every state may call, as the Skill tool names them (plugin:skill); a state lists its own. While the plan runs, any other skill waits until the user names it. Fixed when the plan locks.' },
+    source: { type: 'string', description: 'define: where plan is written' },
+    skills: { type: 'array', items: { type: 'string' }, description: 'define: plan-wide allowed skills (plugin:skill); fixed at lock' },
     decisions: {
       type: 'array',
-      description: 'define: decisions already made',
+      description: 'define: prior decisions',
       items: { type: 'object', properties: { topic: { type: 'string' }, choice: { type: 'string' }, reason: { type: 'string' } }, required: ['topic', 'choice'] },
     },
     loops: { type: 'array', items: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 2 }, description: 'define: [from, to] back edges' },
-    to: { type: 'string', description: 'advance: the next state id, a loop target, or "done"; brief: the ready state; skip: the state the user skips' },
-    brief: { type: 'string', description: "brief: the member agent's task, what to do and what to watch for" },
-    agent: { type: 'string', description: 'brief: the agent file its member runs as, such as quick-worker. Left out, the session decides. Its effort comes from that file' },
-    model: { type: 'string', description: 'brief: the model its member runs on, such as sonnet. Left out, the agent file or the session decides' },
-    intent: { type: 'string', description: 'propose: what you will do in the state, in plain words for the user' },
-    evidence: { type: 'string', description: 'advance: what you found (needed for states without a check and for loops)' },
-    outcome: { type: 'string', description: 'advance forward: what was done in the state you leave, in one or two plain sentences, shown on its task page' },
-    files: { type: 'array', items: { type: 'string' }, description: 'amend: files to add to the active state. flow, for an instruction at start or close: only the states that edit these globs hear it' },
-    text: { type: 'string', description: 'flow: in place of states, an instruction (words Sentinel hands Claude at one moment) for the user to save: its text, a few plain lines' },
+    to: { type: 'string', description: 'advance/brief/skip: target state id or "done"' },
+    brief: { type: 'string', description: 'brief: member agent task and guidance' },
+    agent: { type: 'string', description: 'brief: agent file name' },
+    model: { type: 'string', description: 'brief: member model name' },
+    intent: { type: 'string', description: 'propose: plain intent for user approval' },
+    evidence: { type: 'string', description: 'advance: proof for no-check state or loop reason' },
+    outcome: { type: 'string', description: 'advance: 1-2 plain sentences on what finished' },
+    files: { type: 'array', items: { type: 'string' }, description: 'amend: files to add; flow start/close instruction: matching globs' },
+    text: { type: 'string', description: 'flow: instruction text (in place of states)' },
     at: {
       type: 'string', enum: ['draft', 'start', 'close', 'final', 'always'],
-      description: "flow, with text: the instruction's moment: draft (while a plan is drafted), start (as a state that edits files starts), close (before such a state advances; told at its start), final (before the plan completes), always (every turn)",
+      description: 'flow instruction moment',
     },
     // Listed so the engine passes it as a list: a top-level field the schema leaves out arrives as Claude's text.
     settings: {
       type: 'array',
-      description: "define, revise, only when the Library's per-state settings switch is on: the plan's own settings where it differs from its weight. Each is { weight } or { name, on } for a Library instruction, with why (one line) or quote (the user's words). A looser one waits for the user on the draft",
+      description: 'define/revise with state-settings on: per-plan { weight } or { name, on } overrides with why or quote',
       items: {
         type: 'object',
         properties: {
@@ -185,68 +199,68 @@ export const SCHEMA = {
     },
     depth: {
       type: 'array',
-      description: 'define, for a draft the user locks with /sentinel lock: your answers to what an expert would do here, the rawest material to start from, the methods, and what shows the result is right. Set on for the ones you recommend: they start ticked, and the user unticks what they don\'t want or ticks others as they lock it',
+      description: 'define: depth-before-size choices; set on for recommended defaults',
       items: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: 'a short word the user ticks with /sentinel lock <id>; not "none"' },
-          on: { type: 'boolean', description: 'true for an answer you recommend: it starts ticked' },
-          text: { type: 'string', description: 'the answer, one line' },
-          ask: { type: 'string', enum: ['expert', 'raw', 'methods', 'proof'], description: 'the question it answers' },
-          state: { type: 'string', description: 'a state of this plan that is there only for this answer: Sentinel takes it out unless the user ticks the answer' },
+          id: { type: 'string', description: 'tick id (not "none")' },
+          on: { type: 'boolean', description: 'default ticked' },
+          text: { type: 'string', description: 'one-line choice' },
+          ask: { type: 'string', enum: ['expert', 'raw', 'methods', 'proof'], description: 'depth question' },
+          state: { type: 'string', description: 'optional state id dropped if unticked' },
         },
         required: ['id', 'text'],
       },
     },
     points: {
       type: 'array',
-      description: "define, revise (a draft only): every point the user asked for, so a dropped request shows before they lock. Each quotes their words in \"said\" (the same word-for-word check as a state's asked) and has either \"states\", the ids of the states that deliver it, or \"left\", one line on why you left it out. Revise sends the whole list again; once a plan runs it is fixed.",
+      description: 'define/revise (draft): user requests mapped to states or left reason',
       items: {
         type: 'object',
         properties: {
-          said: { type: 'string', description: "the user's words, copied exactly" },
-          states: { type: 'array', items: { type: 'string' }, description: 'the ids of the states that deliver it' },
-          left: { type: 'string', description: 'why you left it out, one line' },
+          said: { type: 'string', description: 'exact user quote' },
+          states: { type: 'array', items: { type: 'string' }, description: 'delivering state ids' },
+          left: { type: 'string', description: 'one-line omission reason' },
         },
         required: ['said'],
       },
     },
     system: {
       type: 'object',
-      description: "define, revise, map: the system map's parts, lines and people that this plan builds or changes, joined to the project's map in .sentinel/system.json. A part or person with an id already on the map replaces it. Sentinel sets every part's status itself; the drawing says only what the parts are.",
+      description: 'define/revise/map: system map parts, lines, and actors merged into .sentinel/system.json',
       properties: {
-        name: { type: 'string', description: "the map's name, for a project that has none yet" },
+        name: { type: 'string', description: 'map name (if unset)' },
         parts: {
           type: 'array',
-          description: 'a part is one thing the system is made of. Put it inside another with parent; files are globs from the project root. Something outside the project (Redis, a service in another repo) has kind "outside" and evidence, in place of files.',
+          description: 'parts in system (leaf or parent group, or kind "outside" with evidence)',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string', description: 'lower-case letters, digits, - and _' },
+              id: { type: 'string', description: 'id ([a-z0-9_-])' },
               name: { type: 'string' },
-              parent: { type: 'string', description: 'the id of the part this one is inside' },
-              desc: { type: 'string', description: 'one line on what it does' },
-              files: { type: 'array', items: { type: 'string' }, description: 'globs of the files that make up the part' },
+              parent: { type: 'string', description: 'parent part id' },
+              desc: { type: 'string', description: 'one-line summary' },
+              files: { type: 'array', items: { type: 'string' }, description: 'globs from root' },
               kind: { type: 'string', enum: ['outside'] },
-              evidence: { type: 'object', description: 'outside parts only, one of: {"seen": [{"file", "text"}]} (Sentinel checks the text is in the file), {"said": "what the user told you"} or {"guess": "why you think so"}' },
-              where: { type: 'string', description: 'outside parts: where it runs, such as a container' },
+              evidence: { type: 'object', description: 'outside only: {seen:[{file,text}]}, {said}, or {guess}' },
+              where: { type: 'string', description: 'outside host/runtime' },
             },
             required: ['id', 'name'],
           },
         },
-        lines: { type: 'array', description: 'what passes between two parts or people', items: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, says: { type: 'string' } }, required: ['from', 'to', 'says'] } },
-        actors: { type: 'array', description: 'the people or systems that use it', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' }, desc: { type: 'string' } }, required: ['id', 'name'] } },
+        lines: { type: 'array', description: 'connections between parts/actors', items: { type: 'object', properties: { from: { type: 'string' }, to: { type: 'string' }, says: { type: 'string' } }, required: ['from', 'to', 'says'] } },
+        actors: { type: 'array', description: 'external users or systems', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' }, desc: { type: 'string' } }, required: ['id', 'name'] } },
       },
     },
-    area: { type: 'string', description: 'status: the id of a part; the reply shows that part, what is inside it, its files and its lines' },
-    drop: { type: 'array', items: { type: 'string' }, description: 'map: ids of parts you drew in this plan, to take off the map; needs a reason. A part a state builds, or one on the map the user locked, stays.' },
-    redraw: { type: 'array', items: { type: 'string' }, description: 'map: ids of the parts or areas you reread and redrew because the user asked; "system" holds the new drawing' },
-    check: { type: 'string', description: 'amend: replace the active state check' },
-    reason: { type: 'string', description: 'amend, decide, escalate, skip, finish, map, define with a preset: why' },
-    topic: { type: 'string', description: 'decide: what was decided' },
-    choice: { type: 'string', description: 'decide: the choice' },
-    skip: { type: 'string', description: 'decide: the name of an instruction a state was told and you skip there, with reason; to names the state when it isn\'t the active one, as from a member\'s report. In place of topic and choice' },
-    kind: { type: 'string', enum: ['breaking', 'stuck', 'blocked'], description: 'escalate. blocked: the work waits on something outside, such as a locked machine or someone\'s reply; the reason names what is needed, and then you stop.' },
+    area: { type: 'string', description: 'status: part id to inspect' },
+    drop: { type: 'array', items: { type: 'string' }, description: 'map: unbuilt Claude-drawn part ids to remove (needs reason)' },
+    redraw: { type: 'array', items: { type: 'string' }, description: 'map: part/area ids reread per user ask' },
+    check: { type: 'string', description: 'amend: new check command' },
+    reason: { type: 'string', description: 'amend/decide/escalate/skip/finish/map/define(preset): reason' },
+    topic: { type: 'string', description: 'decide: topic' },
+    choice: { type: 'string', description: 'decide: choice' },
+    skip: { type: 'string', description: 'decide: comma-separated told instruction names to skip (with reason and optional to)' },
+    kind: { type: 'string', enum: ['breaking', 'stuck', 'blocked'], description: 'escalate kind' },
   },
   required: ['action'],
 }
@@ -290,7 +304,7 @@ export const register: Register = on => {
     // (claude -p), never run by the model or another plugin. The engine stamps every run's origin; only the test kit
     // leaves it out.
     const by = (e.origin as { kind?: string } | undefined)?.kind
-    if (/^(lock|reset|pause|resume|skip|finish|hands-free|approve-all|parallel\s|add\s|drop\s|flow\s|on\s|off\s|weight\s|trust\s|mcp\s|preset\s|source)/.test(arg) && by !== undefined && !['composer', 'bridge', 'sdk'].includes(by)) {
+    if (/^(lock|reset|pause|resume|skip|finish|hands-free|approve-all|fine\b|redraw\b|parallel\s|add\s|drop\s|flow\s|on\s|off\s|weight\s|trust\s|mcp\s|preset\s|source)/.test(arg) && !['composer', 'bridge', 'sdk'].includes(by ?? '')) {
       return { text: `Only the user runs /sentinel ${arg.split(/\s/)[0]}, typed at the prompt.` }
     }
     if (arg === 'source') return { text: sourceText(summarize(await read($, run))) }
@@ -320,6 +334,11 @@ export const register: Register = on => {
       await $.fs.write(await runFile($), JSON.stringify(emptyRun())).catch(() => undefined)
       await $.fs.write(await draftFile($), '{}').catch(() => undefined)
       lastDraft = undefined
+      slowSaid.clear()
+      ownTasks.clear()
+      repoRoots.clear()
+      mcpFine = undefined
+      hint = undefined
       void after($)
       return { text: 'Sentinel plan cleared.' }
     }
@@ -420,7 +439,6 @@ export const register: Register = on => {
       return { result: act(await read($, run), input as unknown as PlanInput, now()).text }
     }
     if (tool === 'ExitPlanMode') return signOff($, await next(e))
-    // ponytail: guards Edit and Write only, as the parallel file below; a Bash redirect into the file gets through.
     if (EDITS.has(tool)) {
       const root = await $.session.root()
       const key = pathKey(root, String(input.file_path ?? input.notebook_path ?? ''))
@@ -431,10 +449,17 @@ export const register: Register = on => {
       if (inPreset || [`${root}/.sentinel`, ...(home ? [home] : [])].some(d => pathKey(root, `${d}/library.json`) === key)) {
         return { deny: `The Library's switches are the user's. They change them on the Library page or with /sentinel commands. When they ask you for a change, call ${TOOL} with action "library", the command and their words.` }
       }
+      if (relPath(root, String(input.file_path ?? input.notebook_path ?? ''))?.toLowerCase() === PARALLEL_FILE) {
+        return { deny: "Parallel states are the user's choice. They turn them on or off with /sentinel parallel on or /sentinel parallel off." }
+      }
+      const dotSentinel = pathKey(root, `${root}/.sentinel`)
+      const homeDir = home ? pathKey(root, home) : undefined
+      if (key === dotSentinel || key.startsWith(`${dotSentinel}/`) || (homeDir && (key === homeDir || key.startsWith(`${homeDir}/`)))) {
+        return { deny: "Sentinel's files in .sentinel/ are managed by Sentinel and the user. Do not edit them directly." }
+      }
     }
-    // ponytail: guards Edit and Write only; a Bash redirect into the file gets through.
-    if (EDITS.has(tool) && relPath(await $.session.root(), String(input.file_path ?? input.notebook_path ?? ''))?.toLowerCase() === PARALLEL_FILE) {
-      return { deny: "Parallel states are the user's choice. They turn them on or off with /sentinel parallel on or /sentinel parallel off." }
+    if (SHELLS.has(tool) && mutatesSentinel(String(input.command ?? ''))) {
+      return { deny: "Sentinel's files in .sentinel/ cannot be modified from the shell. Use Sentinel's commands or plan tool instead." }
     }
     const r = await read($, run)
     if (!isLive(r) || NEUTRAL.has(tool)) return tool === 'AskUserQuestion' ? (await ask($, e, next))[0] : next(e)
@@ -471,26 +496,53 @@ export const register: Register = on => {
       const file = String(input.file_path ?? input.notebook_path ?? '')
       const root = await $.session.root()
       const rel = relPath(root, file)
-      // Outside the project, but a check may still read it.
+      const own = sub ? await memberOf($, r, e.agentId!) : undefined
+      const wf = sub ? workflowStepOf(r, e.agentId) : undefined
       if (rel === undefined) {
-        await change($, touched)
-        return next(e)
+        if (own) {
+          await lane($, r, e.agentId!, { label: `${tool} ${file} (refused)` })
+          return { deny: `You work on ${own} in .claude/worktrees/${r.running![own]!.name}/. Edit files there, not outside the project.` }
+        }
+        if (wf) {
+          await lane($, r, e.agentId!, { label: `${tool} ${file} (refused)` })
+          return { deny: `You are an agent of ${wf}'s workflow and only read: you cannot edit files outside the project.` }
+        }
+        if (!sub) {
+          const hold = notYet(r)
+          if (hold) return record($, { deny: hold }, { kind: 'edit', label: `${tool} ${file}`, file, denied: true, why: `${file} (${stateOf(r)?.id} waits for your OK)` })
+          const userHome = (await $.env.get('HOME').catch(() => undefined)) || (await $.env.get('USERPROFILE').catch(() => undefined))
+          const resolved = userHome && file.startsWith('~/') ? `${userHome}/${file.slice(2)}` : file
+          const key = pathKey(root, resolved)
+          const homeKey = userHome ? pathKey(root, userHome) : undefined
+          const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          const allowed = !!homeKey && (key.startsWith(`${homeKey}/.claude/plans/`) || new RegExp(`^${escRe(homeKey)}/\\.claude/projects/[^/]+/memory/`).test(key))
+          if (allowed) {
+            await change($, touched)
+            return next(e)
+          }
+        }
+        const why = `${file} is outside the project (${root}). Sentinel blocks edits outside the project while a plan is running. Pause with /sentinel pause if you need to edit elsewhere.`
+        if (sub) {
+          await lane($, r, e.agentId!, { label: `${tool} ${file} (refused)` })
+          return { deny: why }
+        }
+        return record($, { deny: why }, { kind: 'edit', label: `${tool} ${file}`, file, denied: true, why: `${file} is outside the project` })
       }
       // A member works on its own state in its own worktree, and so does any helper it starts there.
       const member = memberByFile(r, file)
-      const own = sub ? await memberOf($, r, e.agentId!) : undefined
       const scope = own && own !== member
         ? `You work on ${own} in .claude/worktrees/${r.running![own]!.name}/. Edit ${rel} there.`
-        : outOfScope(r, rel, root, member ?? workflowStepOf(r, e.agentId) ?? r.active)
+        : outOfScope(r, rel, root, member ?? wf ?? r.active)
       // The main conversation may fix a done state's files; advance runs that state's check again.
       // ponytail: its helpers may not, as their calls stay out of the ledger that advance reads.
       const fix = scope && !sub && !member ? fixOf(r, rel, root) : undefined
-      const why = (!own && !member && notYet(r)) || (fix ? undefined : scope)
+      const hold = !own && !member ? notYet(r) : undefined
+      const why = hold || (fix ? undefined : scope)
       if (why && sub) {
         await lane($, r, e.agentId!, { label: `${tool} ${rel} (refused)` })
         return { deny: why }
       }
-      if (why) return record($, { deny: why }, { kind: 'edit', label: `${tool} ${rel}`, file: rel, denied: true })
+      if (why) return record($, { deny: why }, { kind: 'edit', label: `${tool} ${rel}`, file: rel, denied: true, ...(hold ? { why: `${rel} (${stateOf(r)?.id} waits for your OK)` } : {}) })
       if (sub) {
         // A helper of the main conversation edits the main checkout: the visit's snapshot comes first, and its edit counts
         // for the kept review and the rerun. It stays out of the calls, so the health window doesn't see it.
@@ -563,7 +615,21 @@ export const register: Register = on => {
 
     const ran = await next(e)
     return record($, ran, { kind: 'look', label: lookLabel(tool, input), fp: lookPrint(tool, input, ran.text ?? '') })
-  }).catch(($, e, next) => next(e))
+  }).catch(async ($, e, next) => {
+    if (next.called) return next(e)
+    // With a plan running, or no run file to read, every call is held. With none running, only what reaches Sentinel's
+    // own files is: the plan tool, and an edit or shell command on .sentinel/.
+    const tool = String(e.tool)
+    const input = e as unknown as Record<string, unknown>
+    const live = await read($, run).then(isLive, () => true)
+    const sentinels = tool === TOOL
+      || (EDITS.has(tool) && IN_SENTINEL.test(String(input.file_path ?? input.notebook_path ?? '')))
+      || (SHELLS.has(tool) && mutatesSentinel(String(input.command ?? '')))
+    if (live || sentinels) {
+      return { deny: 'Sentinel hit an internal error while checking this tool call and blocked it to fail safe. Retry or run /sentinel status.' }
+    }
+    return next(e)
+  })
 
   // Keep going when the model stops mid-plan, at most AUTO_CAP times without a state change.
   on('turn.start', async ($, e, next) => {
@@ -678,7 +744,7 @@ export const register: Register = on => {
       .catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
     await change($, x => workflowStarted(x, key, ran.deny === undefined ? ran.agentId : undefined, ran.deny === undefined ? ran.model : undefined))
     return ran
-  })
+  }).catch(($, e, next) => (next.called ? next(e) : e.workflow ? { deny: 'Sentinel hit an internal error while checking this workflow agent and held it to fail safe.' } : next(e)))
 
   // A prompt the person typed answers what waits on them and resets the auto-continue count. In the turn it starts, the
   // model may skip a state they asked to skip. Sentinel's own prompts come from the plugin, so they never count.
@@ -693,7 +759,7 @@ export const register: Register = on => {
     if (look) return { drop: `overseer: ${look.word ?? 'answered'}` }
     const res = await next(e)
     if (!('drop' in res) && (e.origin.kind === 'composer' || e.origin.kind === 'bridge')) {
-      await userSpoke($)
+      await userSpoke($, e.text)
       // What the person typed, for a quote to use. A prompt they don't see as typed isn't theirs.
       // ponytail: an AskUserQuestion answer doesn't count as a message yet.
       if (!e.isMeta) await keepSaid($, s => ({ ...s, messages: [...s.messages, { text: e.text, at: now() }].slice(-MAX_SAID) }))
@@ -731,13 +797,21 @@ let typedAt = 0
 let typedClock = 0
 const clockMs = ($: $) => $.clock.now().catch(() => Date.now())
 // The user typed a prompt or answered a question: it answers what waits on them, and holds back the next push.
-async function userSpoke($: $) {
+// A reply that starts by refusing doesn't approve a breaking escalation.
+const REFUSES = /^\s*(?:no|nope|nah|don[’']?t|do\s+not|stop|cancel|reject|deny)\b/i
+async function userSpoke($: $, text = '') {
   typedAt = Date.now()
   typedClock = await clockMs($)
-  await change($, r => heard(r, Date.now()))
+  const refuses = REFUSES.test(text)
+  await change($, r => {
+    const h = heard(r, Math.max(Date.now(), (r.escalatedAt ?? 0) + 1), !refuses)
+    // A refusal answers the breaking escalation, so a later message can't approve it: Claude escalates again to ask anew.
+    return refuses && h.breakingAt !== undefined ? { ...h, breakingAt: undefined } : h
+  })
+  await after($)
 }
 // A question reaches a user who typed this recently; one who has been away longer, Claude decides for.
-const ASK_MS = 15 * 60_000
+const ASK_MS = 2 * 60_000
 const typedLately = async ($: $) => typedAt > 0 && (await clockMs($)) - typedClock < ASK_MS
 let turnAt = 0
 let lastTurnAt = 0
@@ -1048,8 +1122,8 @@ async function overseerAnswered($: $, id: string, answer: string) {
     const lift = word === 'fine' && trap !== undefined ? r.traps.find(x => x.step === trap && x.end === undefined) : undefined
     return {
       ...r,
-      looks: [...(r.looks ?? []), { state, why: trap === undefined ? 'time' : 'stuck', ...(trap !== undefined ? { trap } : {}), at, word, ...(whole ? { line: whole } : {}) }],
-      traps: lift ? r.traps.map(x => (x === lift ? { ...x, end: r.step, muted: true } : x)) : r.traps,
+      looks: [...(r.looks ?? []), { state, why: trap === undefined ? 'time' as const : 'stuck' as const, ...(trap !== undefined ? { trap } : {}), at, word, ...(whole ? { line: whole } : {}) }].slice(-100),
+      traps: lift ? r.traps.map(x => (x === lift ? { ...x, end: r.step, muted: true as const, mutedUntil: r.step + 2 * K } : x)) : r.traps,
       log: [...r.log, { t: now(), icon: '!', tone: word === 'fine' || word === 'silent' ? 'dim' : 'warn', text: `${state} · overseer: ${word}${line ? ` · ${line}` : ''}` },
         ...(lift ? [{ t: now(), icon: '✓', tone: 'ok' as const, text: 'Released · the overseer says it is moving' }] : [])],
     }
@@ -1057,7 +1131,7 @@ async function overseerAnswered($: $, id: string, answer: string) {
   const r = await read($, run)
   if (word === 'silent' || !isLive(r) || r.active !== state) return
   const mark = trap === undefined ? undefined : r.traps.find(x => x.step === trap)
-  if (mark?.muted) return nudge($, `${TAG} Sentinel's overseer looked at the stuck mark on ${state} and says the work is moving${rest ? `:\n${rest}` : '.'}\nThe stuck mark is lifted, and no more stuck notes come in this visit. Go on.`, holdsNudge(r))
+  if (mark?.muted) return nudge($, `${TAG} Sentinel's overseer looked at the stuck mark on ${state} and says the work is moving${rest ? `:\n${rest}` : '.'}\nThe stuck mark is lifted; Sentinel will watch again if it stays stuck. Go on.`, holdsNudge(r))
   if (word === 'fine' || mark?.end !== undefined) return
   $.ui.toast(`Sentinel: the overseer found something on ${state}`)
   if (mark) return nudge($, `${TAG} Sentinel's overseer, a read-only agent, looked at the stuck mark on ${state} and ${word === 'unclear' ? 'says' : 'says it is stuck'}:\n${rest}\nThis does not stop the run. Try what it says. Record what you found with "decide" and the topic "stuck on ${state}", and go on.`, holdsNudge(r))
@@ -1114,7 +1188,7 @@ async function planCall($: $, raw: PlanInput, user = false, signal?: AbortSignal
   const typed = user || spoke()
   // What a plan is locked with comes from the switches files, never from the model.
   const { library: _library, named: _named, messages: _messages, drawn: _drawn, approved: _approved, ...sent } = raw
-  let input = relInput(await $.session.root(), { ...sent, ...(sent.states ? { states: sent.states.map(({ weightOk: _ok, ...s }) => s) } : {}) })
+  let input = relInput(await $.session.root(), { ...sent, ...(sent.states ? { states: sent.states.map(({ weightOk: _ok, flow: _flow, ...s }) => s) } : {}) })
   // A skip may name a built-in by its title, as the Library page shows it.
   if (input.action === 'decide' && input.skip) input = { ...input, skip: input.skip.split(',').map(n => BUILTINS.find(b => b.title.toLowerCase() === n.trim().toLowerCase())?.name ?? n.trim()).join(', ') }
   const label = `plan ${input.action}${input.to ? ` → ${input.to}` : ''}`
@@ -1405,11 +1479,14 @@ async function drawn($: $, was: Run, input: PlanInput, outside = false): Promise
   // part reads Will change, and Already there if the state leaves it alone. Later, files of a built part may be the plan's.
   const fresh = input.action === 'define' || (input.action === 'revise' && !!was.draft)
   const look = map.parts.filter(p => p.files?.length && !groups.has(p.id) && (fresh || !built.has(p.id)))
-  const found = await Promise.all(look.slice(0, EXISTS_CAP).map(async p => {
-    // A git that fails here stops nothing: the part just isn't counted as there.
-    const fp = await fingerprint(p.files, inRoot).catch(() => undefined)
+  const capped = look.slice(0, EXISTS_CAP)
+  const prints = capped.length
+    ? await fingerprintMany(capped.map(p => ({ id: p.id, globs: p.files })), inRoot, globMatch).catch(() => ({} as Record<string, Fingerprint>))
+    : ({} as Record<string, Fingerprint>)
+  const found = capped.map(p => {
+    const fp = prints[p.id]
     return fp && 'files' in fp && fp.files > 0 ? p.id : undefined
-  }))
+  })
   const exists = [...found.filter((id): id is string => !!id), ...look.slice(EXISTS_CAP).map(p => p.id)]
   return { input: { ...rest, drawn: { map, exists } }, guessed }
 }
@@ -1533,12 +1610,12 @@ let flowSaid: { at: number; ok: boolean; text: string } | undefined
 // The project's .sentinel folder, the one in the user's home folder, or the preset's this project points at. A preset
 // is there when its library.json is; a pointer that isn't a plain name points nowhere, so nothing reads or writes
 // outside ~/.sentinel/presets.
-async function sentinelDir($: $, scope: Scope): Promise<string | undefined> {
+async function sentinelDir($: $, scope: Scope, presetOverride?: string | null): Promise<string | undefined> {
   if (scope === 'project') return `${await $.session.root()}/.sentinel`
   const home = (await $.env.get('HOME').catch(() => undefined)) || (await $.env.get('USERPROFILE').catch(() => undefined))
   const dir = home ? `${home.replace(/\\/g, '/').replace(/\/$/, '')}/.sentinel` : undefined
   if (scope === 'personal' || !dir) return dir
-  const name = (await switches($, 'project')).preset
+  const name = presetOverride === undefined ? (await switches($, 'project')).preset : presetOverride ?? undefined
   const at = `${dir}/presets/${name}`
   return name && presetName(name) === name && (await $.fs.exists(`${at}/library.json`).catch(() => false)) ? at : undefined
 }
@@ -1550,8 +1627,8 @@ async function noDir($: $, scope: Scope): Promise<string> {
     ? `The preset ${name} isn't on this computer, so Sentinel can't change it. Import it, or pick another with /sentinel preset <name>.`
     : 'This project uses no preset, so there is none to change. /sentinel preset <name> picks one.'
 }
-const itemDir = async ($: $, kind: Kind, scope: Scope) => {
-  const dir = await sentinelDir($, scope)
+const itemDir = async ($: $, kind: Kind, scope: Scope, presetOverride?: string | null) => {
+  const dir = await sentinelDir($, scope, presetOverride)
   return dir ? `${dir}/${DIRS[kind]}` : undefined
 }
 
@@ -1574,14 +1651,18 @@ const nameTaken = (name: string, by: Kind) => `"${name}" is already the name of 
 // name is its item's name; on a clash within a kind the closest wins. A name serves one item across both kinds: a
 // built-in keeps it over a file of the other kind, and a flow over an instruction. A file with a built-in's name of
 // its own kind takes the built-in's place and keeps its weights.
-async function loadLibrary($: $): Promise<{ flows: Saved[]; instructions: SavedIns[] }> {
+async function loadLibrary($: $, presetOverride?: string | null): Promise<{ flows: Saved[]; instructions: SavedIns[] }> {
   const bad: string[] = []
   const t = ((await $.store.get(TRUSTED).catch(() => undefined)) ?? {}) as Record<string, string>
-  presetIn = (await sentinelDir($, 'preset')) ? (await switches($, 'project')).preset : undefined
+  const targetPreset = presetOverride === undefined ? (await switches($, 'project')).preset : presetOverride ?? undefined
+  const hasPreset = !!(await sentinelDir($, 'preset', presetOverride))
+  const activePreset = hasPreset ? targetPreset : undefined
+  if (presetOverride === undefined) presetIn = activePreset
+  const shownFor = (scope: Scope, rest: string) => `${scope === 'project' ? '' : '~/'}.sentinel/${scope === 'preset' ? `presets/${activePreset}/` : ''}${rest}`
   async function files<T extends { name: string }>(kind: Kind, of: (raw: unknown) => T | string) {
     const out: (T & { scope: Scope; file: string; trusted: boolean })[] = []
     for (const scope of ['project', 'preset', 'personal'] as const) {
-      const dir = await itemDir($, kind, scope)
+      const dir = await itemDir($, kind, scope, presetOverride)
       for (const e of dir ? await $.fs.list(dir).catch(() => []) : []) {
         if (e.kind !== 'file' || !e.name.endsWith('.json')) continue
         let f: T | string
@@ -1590,14 +1671,14 @@ async function loadLibrary($: $): Promise<{ flows: Saved[]; instructions: SavedI
         } catch (err) {
           f = err instanceof Error ? err.message : String(err)
         }
-        if (typeof f === 'string') bad.push(`${shown(scope, `${DIRS[kind]}/${e.name}`)}: ${f}`)
+        if (typeof f === 'string') bad.push(`${shownFor(scope, `${DIRS[kind]}/${e.name}`)}: ${f}`)
         else if (!out.some(x => x.name === f.name)) out.push({ ...f, scope, file: `${dir}/${e.name}`, trusted: t[`${dir}/${e.name}`] === JSON.stringify(f) })
       }
     }
     return out
   }
   const own = (x: { name: string; scope: Scope }, kind: Kind, others: readonly { name: string }[]) =>
-    !others.some(o => o.name === x.name) || (bad.push(`${shown(x.scope, `${DIRS[kind]}/${x.name}.json`)}: ${nameTaken(x.name, kind === 'flow' ? 'instruction' : 'flow')}`), false)
+    !others.some(o => o.name === x.name) || (bad.push(`${shownFor(x.scope, `${DIRS[kind]}/${x.name}.json`)}: ${nameTaken(x.name, kind === 'flow' ? 'instruction' : 'flow')}`), false)
   const mine = (await files('flow', flowOf)).filter(f => own(f, 'flow', BUILTINS))
   const instructions = (await files('instruction', instructionOf)).filter(x => own(x, 'instruction', [...mine, ...BUILTIN_FLOWS]))
   const flows: Saved[] = [
@@ -1607,16 +1688,19 @@ async function loadLibrary($: $): Promise<{ flows: Saved[]; instructions: SavedI
     }),
     ...BUILTIN_FLOWS.filter(b => !mine.some(f => f.name === b.name)).map(b => ({ ...b, scope: 'built-in' as const, file: '', trusted: true })),
   ]
-  flowBad = bad
-  flowsSeen = flows
+  if (presetOverride === undefined) {
+    flowBad = bad
+    flowsSeen = flows
+  }
   return { flows, instructions }
 }
 const loadFlows = async ($: $) => (await loadLibrary($)).flows
 
 // The instructions as the Library lists them: the built-ins, each replaced by a file of its name, then the user's own.
 // The user's are told; one that replaces a built-in keeps its weights.
-function insItems(user: SavedIns[]): Omit<LibraryItem, 'on'>[] {
-  const mine = ({ file: _file, ...x }: SavedIns, weights?: Weight[]) => ({ ...x, file: shown(x.scope, `instructions/${x.name}.json`), kind: 'told' as const, ...(weights ? { weights } : {}) })
+function insItems(user: SavedIns[], presetLabel = presetIn): Omit<LibraryItem, 'on'>[] {
+  const pathOf = (x: SavedIns) => `${x.scope === 'project' ? '' : '~/'}.sentinel/${x.scope === 'preset' ? `presets/${presetLabel}/` : ''}instructions/${x.name}.json`
+  const mine = ({ file: _file, ...x }: SavedIns, weights?: Weight[]) => ({ ...x, file: pathOf(x as SavedIns), kind: 'told' as const, ...(weights ? { weights } : {}) })
   return [
     ...BUILTINS.map(b => {
       const f = user.find(x => x.name === b.name)
@@ -1743,7 +1827,7 @@ async function saveItem($: $, raw: unknown, scope: Scope): Promise<{ ok: boolean
 
 // $.fs has no delete, so Node does it, as the dashboard needs Node anyway. The path goes in as an argument. A name
 // serves one item, so the flow or the instruction of that name goes.
-const rm = ($: $, file: string) => $.process.run(['node', '-e', 'require("fs").rmSync(process.argv[1])', file], { timeoutMs: 10_000 }).then(x => x.exitCode === 0, () => false)
+const rm = ($: $, file: string) => $.process.run(['node', '-e', 'require("fs").rmSync(process.argv[1], { force: true })', file], { timeoutMs: 10_000 }).then(x => x.exitCode === 0, () => false)
 async function deleteItem($: $, name: string, scope: Scope): Promise<{ ok: boolean; text: string }> {
   for (const kind of ['flow', 'instruction'] as const) {
     const dir = await itemDir($, kind, scope)
@@ -1932,22 +2016,26 @@ async function pickPreset($: $, raw: PlanInput, i: PlanInput, label: string, use
   const why = i.reason?.trim().slice(0, 200)
   const quote = i.quote?.trim().slice(0, 200)
   if (!why && !quote) return deny('preset needs "reason": one line on why it fits this plan.')
+  // Compute candidate post-pick state in memory before touching .sentinel/library.json so an unauthorized pick never writes to disk.
+  const { flows: nextFlows, instructions: nextIns } = await loadLibrary($, name ?? null)
+  const presetDirPath = await sentinelDir($, 'preset', name ?? null)
+  const nextPresetSw = presetDirPath ? await switchesAt($, `${presetDirPath}/library.json`) : {}
+  const nextOn = libraryOn([...insItems(nextIns, name), ...nextFlows], { ...before.project, preset: name }, before.personal, nextPresetSw)
+  const loose = pickLoosens(before, nextOn)
+  // Words recorded as the user's are checked even on a pick that only adds rules.
+  if (loose.length || quote) {
+    const wrong = notAsked((await saidNow($)).messages.at(-1)?.text, quote, { names: name ? [name] : [...(was ? [was] : []), 'preset'], looser: loose.length > 0 })
+    if (wrong) {
+      return deny(loose.length
+        ? `Picking ${name ?? 'no preset'} loosens the rules here: ${loose.join(', and ')}. ${quote ? `${wrong} ` : ''}Ask the user, then send define again with "quote": their words naming ${name ?? was ?? 'it'}.`
+        : `${wrong} Or send define again with "reason" in place of "quote".`)
+    }
+  }
   const failed = await point($, name)
   if (failed) return deny(failed)
   const back = async () => {
     await point($, was)
     await changed($)
-  }
-  const loose = pickLoosens(before, await libraryNow($))
-  // Words recorded as the user's are checked even on a pick that only adds rules.
-  if (loose.length || quote) {
-    const wrong = notAsked((await saidNow($)).messages.at(-1)?.text, quote, { names: name ? [name] : [...(was ? [was] : []), 'preset'], looser: loose.length > 0 })
-    if (wrong) {
-      await back()
-      return deny(loose.length
-        ? `Picking ${name ?? 'no preset'} loosens the rules here: ${loose.join(', and ')}. ${quote ? `${wrong} ` : ''}Ask the user, then send define again with "quote": their words naming ${name ?? was ?? 'it'}.`
-        : `${wrong} Or send define again with "reason" in place of "quote".`)
-    }
   }
   const out = await planCall($, rest, user, signal, agreed, { name: name ?? 'none', ...(was ? { was } : {}), ...(quote ? { quote } : { why: why! }) }).catch(async e => {
     await back()
@@ -2484,15 +2572,20 @@ async function worktree($: $, id: string, repo: Repo): Promise<Checkout | { deny
 // index, <dir>/<name>.index in the project's .sentinel folder, so HEAD, the branches and the user's index stay as they are.
 // ponytail: a fresh index hashes every file, and each member leaves its index file in .sentinel/; seed it from the real index if big repos get slow.
 async function snapTree($: $, top: string, dir: string, name: string, message: string): Promise<string> {
-  const index = { GIT_INDEX_FILE: `${dir}/${name}.index` }
+  const indexFile = `${dir}/${name}.index`
+  const index = { GIT_INDEX_FILE: indexFile }
   const who = { GIT_AUTHOR_NAME: 'Sentinel', GIT_AUTHOR_EMAIL: 'sentinel@localhost', GIT_COMMITTER_NAME: 'Sentinel', GIT_COMMITTER_EMAIL: 'sentinel@localhost' }
-  await git($, top, ['read-tree', 'HEAD'], { env: index })
-  // Members' worktrees stay out of the snapshot. git 2.52 exits 1 on an exclude that names a path .gitignore ignores once
-  // that path exists, and git add leaves an ignored folder out anyway, so the exclude goes only where git doesn't ignore it.
-  const ignored = (await $.process.run(['git', 'check-ignore', '-q', '.claude/worktrees/'], { cwd: top, timeoutMs: 120_000, env: index }).catch(() => undefined))?.exitCode === 0
-  await git($, top, ['add', '-A', '--', '.', ...(ignored ? [] : [':(exclude).claude/worktrees'])], { env: index })
-  const tree = (await git($, top, ['write-tree'], { env: index })).trim()
-  return (await git($, top, ['commit-tree', tree, '-p', 'HEAD', '-m', message], { env: who })).trim()
+  try {
+    await git($, top, ['read-tree', 'HEAD'], { env: index })
+    // Members' worktrees stay out of the snapshot. git 2.52 exits 1 on an exclude that names a path .gitignore ignores once
+    // that path exists, and git add leaves an ignored folder out anyway, so the exclude goes only where git doesn't ignore it.
+    const ignored = (await $.process.run(['git', 'check-ignore', '-q', '.claude/worktrees/'], { cwd: top, timeoutMs: 120_000, env: index }).catch(() => undefined))?.exitCode === 0
+    await git($, top, ['add', '-A', '--', '.', ...(ignored ? [] : [':(exclude).claude/worktrees'])], { env: index })
+    const tree = (await git($, top, ['write-tree'], { env: index })).trim()
+    return (await git($, top, ['commit-tree', tree, '-p', 'HEAD', '-m', message], { env: who })).trim()
+  } finally {
+    await rm($, indexFile).catch(() => undefined)
+  }
 }
 
 // fails-without-change: the state's repository as the active state's visit begins, before its first edit, for the rerun
@@ -2815,8 +2908,7 @@ async function mapNow($: $): Promise<SystemMap | undefined> {
 async function printsOf($: $, map: SystemMap, ids: string[]): Promise<Record<string, Fingerprint>> {
   const root = await $.session.root()
   const inRoot: Git = (args, stdin) => git($, root, args, stdin === undefined ? {} : { stdin })
-  const out: Record<string, Fingerprint> = {}
-  for (const id of ids) out[id] = await fingerprint(map.parts.find(p => p.id === id)?.files, inRoot)
+  const out = await fingerprintMany(ids.map(id => ({ id, globs: map.parts.find(p => p.id === id)?.files })), inRoot, globMatch)
   looked = { ...looked, now: { ...looked.now, ...out } }
   return out
 }
@@ -3038,12 +3130,19 @@ const lastLine = (text: string) => text.trimEnd().split(/\r?\n/).at(-1)?.trim().
 type Seen = Record<string, { gap?: number; took?: number; stopped?: true }>
 const seenFile = async ($: $) => `${await $.session.root()}/.sentinel/checks.json`
 const history = async ($: $): Promise<Seen> => $.fs.read(await seenFile($)).then(t => JSON.parse(String(t)) as Seen).catch(() => ({}))
-// A run that ended clears the stop. Every write reads the file first, so runs at the same time keep each other's.
-async function learn($: $, check: string, run: { gap: number; took: number } | 'stopped'): Promise<void> {
-  const h = await history($)
-  const was = h[check]
-  h[check] = run === 'stopped' ? { ...was, stopped: true } : { gap: Math.max(run.gap, was?.gap ?? 0), took: Math.max(run.took, was?.took ?? 0) }
-  await $.fs.write(await seenFile($), JSON.stringify(h)).catch(() => undefined)
+// A run that ended clears the stop. Writes are serialized and capped at MAX_CHECKS so overlapping runs keep each other's.
+const MAX_CHECKS = 200
+let learning: Promise<unknown> = Promise.resolve()
+function learn($: $, check: string, run: { gap: number; took: number } | 'stopped'): Promise<unknown> {
+  return (learning = learning.then(async () => {
+    const h = await history($)
+    const was = h[check]
+    delete h[check]
+    h[check] = run === 'stopped' ? { ...was, stopped: true } : { gap: Math.max(run.gap, was?.gap ?? 0), took: Math.max(run.took, was?.took ?? 0) }
+    const keys = Object.keys(h)
+    for (const k of keys.slice(0, Math.max(0, keys.length - MAX_CHECKS))) delete h[k]
+    await $.fs.write(await seenFile($), JSON.stringify(h)).catch(() => undefined)
+  }).catch(() => undefined))
 }
 
 // Why a check still running looks stuck, if it does. silent: since its output last grew; all: since it started.
@@ -3075,7 +3174,7 @@ async function nap($: $, ms: number): Promise<boolean> {
   const clock = () => $.clock.now().catch(() => Date.now())
   const win = (await $.env.get('OS').catch(() => undefined)) === 'Windows_NT'
   const t = await clock()
-  const argv = win ? ['ping', '-n', String(Math.round(ms / 1000) + 1), '127.0.0.1'] : ['sleep', String(ms / 1000)]
+  const argv = win ? ['node', '-e', 'setTimeout(()=>{}, +process.argv[1])', String(ms)] : ['sleep', String(ms / 1000)]
   await $.process.run(argv, { timeoutMs: ms + 30_000 }).catch(() => undefined)
   const left = ms - ((await clock()) - t)
   return left < ms / 2 ? true : $.clock.sleep(left).then(() => true, () => false)
@@ -3112,7 +3211,7 @@ async function runCheck($: $, check: string, o: { dir?: string; signal?: AbortSi
   }
   try {
     // The subshell keeps the model's shell where it was; the tool may append notes after the echo.
-    const ran = await $.tool.call({ tool: 'Bash', command: `(cd '${root}' && ${check}); echo "[sentinel] exit $?"`, timeout: Math.min(o.cap ?? FG_MS, FG_MS), description: CHECK })
+    const ran = await $.tool.call({ tool: 'Bash', command: `(cd '${root}' && {\n${check}\n}); echo "[sentinel] exit $?"`, timeout: Math.min(o.cap ?? FG_MS, FG_MS), description: CHECK })
       .catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }) as Result)
     if (ran.deny !== undefined) return { deny: ran.deny }
     const task = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
@@ -3237,9 +3336,10 @@ async function finalChecks($: $, checks: string[], proofs: Proofs, signal?: Abor
   // Aborted by a failure, to stop the check beside it. Each round of side-by-side runs has its own.
   let halt = new AbortController()
   let confirmed = false
-  const logged = async (c: string) => {
+  const logged = async (c: string, again: boolean) => {
     await log(`start  ${c}`)
     const ran = await runCheck($, c, { signal: signal ? AbortSignal.any([signal, halt.signal]) : halt.signal })
+    if (!again && !('deny' in ran) && ran.ended && !ran.pass) halt.abort()
     await log(howRan(c, ran, signal?.aborted ? 'stopped by the user' : halt.signal.aborted ? 'stopped, another check failed' : undefined))
     return ran
   }
@@ -3248,7 +3348,7 @@ async function finalChecks($: $, checks: string[], proofs: Proofs, signal?: Abor
   const runOne = async (c: string, again: boolean) => {
     const who = ids(c)
     await show(s => ({ ...s, going: [...s.going, ...who] }))
-    const ran = await logged(c)
+    const ran = await logged(c, again)
     const pass = 'deny' in ran || !ran.ended ? undefined : ran.pass
     await show(s => ({ ...s, going: s.going.filter(g => !who.includes(g)), passed: s.passed + (pass === true ? 1 : 0), failed: s.failed + (again ? (pass === true ? -1 : 0) : pass === false ? 1 : 0) }))
     if ('deny' in ran) return
@@ -3332,9 +3432,10 @@ const record = async ($: $, ran: Result, o: Observed) => attach(attach(ran, awai
 async function track($: $, o: Observed): Promise<string | undefined> {
   let note: string | undefined
   let trapped: Trap | undefined
+  const at = await $.clock.now().catch(() => Date.now())
   await change($, r => {
     // Any check run clears one stopped as stuck.
-    const out = observe(o.kind === 'check' && r.hung ? { ...r, hung: undefined } : r, o, now())
+    const out = observe(o.kind === 'check' && r.hung ? { ...r, hung: undefined } : r, o, now(), at)
     note = out.note
     trapped = out.trapped
     return out.run
@@ -3356,7 +3457,7 @@ function attach(ran: Result, note: string | undefined): Result {
 
 // Never throws: it runs after the response has gone on its way. agent: the subagent's id, absent for the main conversation.
 function spent($: $, u: Parameters<typeof addSpend>[1], effort: unknown, agent: string | undefined) {
-  void change($, r => workflowSpend(addSpend(r, u, effort === undefined ? undefined : String(effort), agent !== undefined, new Date().toISOString()), agent, u))
+  void update($, run, r => workflowSpend(addSpend(r, u, effort === undefined ? undefined : String(effort), agent !== undefined, new Date().toISOString()), agent, u))
     .then(() => meter($)).then(() => after($)).catch(() => undefined)
 }
 
@@ -3378,7 +3479,7 @@ async function metered($: $) {
     await update($, watching, () => seen.watch)
     if (seen.price) await $.store.set(PRICES, (prices = keptPrices(prices, seen.price)))
   }
-  await change($, r => addUsage(r, usd, u.rateLimits, perPoint(prices)))
+  await update($, run, r => addUsage(r, usd, u.rateLimits, perPoint(prices)))
 }
 
 // .sentinel/ holds Sentinel's run files, kept out of git, and the project's Library (flows, instructions and switches),
@@ -3510,7 +3611,10 @@ async function openBrowser($: $): Promise<string> {
   const file = `${dir}/view.html`
   if (!url) await $.fs.write(file, String(await $.fs.read(`${$.plugin.root}/web/view.html`)))
   const target = url ?? file
-  const openers = [['cmd', '/c', 'start', '', url ?? file.replace(/\//g, '\\')], ['open', target], ['xdg-open', target]]
+  // A hooks module has no Node, so no process.platform: Windows says so in OS, and elsewhere xdg-open goes first, as
+  // Debian's open is openvt, and macOS has no xdg-open.
+  const win = (await $.env.get('OS').catch(() => undefined)) === 'Windows_NT'
+  const openers = win ? [['cmd', '/c', 'start', '', url ?? file.replace(/\//g, '\\')]] : [['xdg-open', target], ['open', target]]
   if (!url || !(await toHub($, url))) {
     for (const argv of openers) {
       const ok = await $.process.run(argv, { timeoutMs: 10_000 }).then(x => x.exitCode === 0, () => false)
@@ -3746,13 +3850,13 @@ async function fromPage($: $, m: Record<string, unknown>) {
   if (m.kind === 'pause') return void (await pause($))
   if (m.kind === 'ahead' && typeof m.on === 'boolean') return void (await setFree($, m.on))
   if (m.kind === 'ready' && blockedOn(r)?.at === m.at) {
-    await change($, x => heard(x, Date.now()))
+    await change($, x => heard(x, Date.now(), false))
     nudge($, `${TAG} The user says this is ready: ${r.blocked!.what} Carry on with ${st.id}.`)
     void after($)
     return
   }
   if (m.kind === 'hint' && text && (openTrap(r) ?? (r.hung?.state === st.id ? r.hung : undefined))?.step === m.trap) {
-    await change($, x => heard(x, Date.now()))
+    await change($, x => heard(x, Date.now(), false))
     nudge($, `${TAG} The user sent a hint from the dashboard about ${st.id}: ${text}`)
     return
   }
@@ -3765,7 +3869,7 @@ async function fromPage($: $, m: Record<string, unknown>) {
   await change($, was => {
     const x = m.kind === 'approve' && m.all === true ? handsFree(was, true, now()) : was
     return {
-      ...(m.kind === 'approve' ? { ...heard(x, Date.now()), pending: x.pending && { ...x.pending, ok: true } } : { ...x, pending: undefined, auto: 0 }),
+      ...(m.kind === 'approve' ? { ...heard(x, Date.now(), true), pending: x.pending && { ...x.pending, ok: true } } : { ...x, pending: undefined, auto: 0 }),
       audit: [...x.audit, { step: x.step, t: now(), state: st.id, kind: 'decided' as const, text: said }],
       log: [...x.log, { t: now(), icon: m.kind === 'approve' ? '✓' : '?', tone: m.kind === 'approve' ? ('ok' as const) : ('ask' as const), text: `${st.id} · ${m.kind === 'approve' ? 'approved' : 'changes asked'}` }],
     }
@@ -3790,7 +3894,7 @@ async function ask($: $, e: Args<'tool.call'>, next: Next<'tool.call'>, q = ''):
   })
   const answers = (out[0].result as { answers?: Record<string, unknown> } | undefined)?.answers
   if (e.agentId === undefined && answers && Object.values(answers).some(v => typeof v === 'string' && v.trim())) {
-    await userSpoke($)
+    await userSpoke($, Object.values(answers).filter(v => typeof v === 'string').join('\n'))
   }
   return out
 }

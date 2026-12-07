@@ -86,7 +86,7 @@ test('a part the state builds from nothing still goes Not built, then Tested, an
   eng.setBash({ fail: false, text: '3 passed' })
   expect(said(await plan($, { action: 'advance', to: 'verify', evidence: 'wrote the guide' }))).toMatch(/Moved to verify/)
   await clock.advance(20)
-  expect(['tested', 'untested']).toContain(word(eng, 'guide'))
+  expect(word(eng, 'guide')).toBe('tested')
 })
 
 test('a git that fails while the lock looks for files stops nothing, and the part is just not counted as there', async ($: any, on: any) => {

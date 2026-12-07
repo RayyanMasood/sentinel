@@ -447,7 +447,7 @@ test('how many parts get a look for their files is bounded; the rest count as th
   const drawing = eng.memory.run!.drawing!
   expect(drawing.warnings).toHaveLength(40)
   expect(drawing.exists).toEqual(many.slice(40).map(p => p.id))
-  expect(eng.runs.filter(r => r.argv.includes('-d')).length).toBe(40)
+  expect(eng.runs.filter(r => r.argv.includes('-d')).length).toBe(1)
 })
 
 test('a revise that sends a drawing when there is no draft and no plan that runs is refused as any revise is', async ($: any, on: any) => {

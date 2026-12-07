@@ -15,7 +15,10 @@ function serversOf(tools: readonly string[]): Map<string, string[]> {
   const out = new Map<string, string[]>()
   for (const t of tools) {
     const m = /^mcp__(.+?)__(.+)$/.exec(t)
-    if (m) out.set(m[1]!, [...(out.get(m[1]!) ?? []), m[2]!])
+    if (!m) continue
+    const list = out.get(m[1]!)
+    if (list) list.push(m[2]!)
+    else out.set(m[1]!, [m[2]!])
   }
   return out
 }

@@ -141,7 +141,7 @@ test('a quote for something looser has to name it, as any five words would other
 test('a short quote: a name and one more word for what is stricter, five words for what is looser', () => {
   const msg = "don't go light on this, make export thorough please, and use the failure-list, don't skip failure-list"
   expect(checkSetting(msg, 'go light', 'light', false)).toBe('short')
-  expect(checkSetting(msg, "don't go light on this", 'light', false)).toBe('ok')
+  expect(checkSetting(msg, "don't go light on this", 'light', false)).toBe('negated')
   expect(checkSetting(msg, 'export thorough', 'thorough', true)).toBe('ok')
   expect(checkSetting(msg, 'export', 'thorough', true)).toBe('short')
   expect(checkSetting(msg, 'thorough', 'thorough', true)).toBe('short')

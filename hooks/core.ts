@@ -65,10 +65,21 @@ export function helpText(): string {
   return [
     "Sentinel's commands. Type them at the prompt.",
     ...COMMANDS.map(([group, rows]) => `\n${group}\n${rows.map(row).join('\n')}`),
-    '\nCommands that change the plan or the Library run only when you type them. Claude can\'t run them.',
+    '\nCommands that change the plan, the Library, or the System map run only when you type them. Claude can\'t run them.',
   ].join('\n')
 }
 const MAX_CALLS = 400
+const MAX_AUDIT = 200
+const MAX_TRAPS = 100
+const MAX_LANES = 50
+function pushAudit(audit: Audit[], ...items: Audit[]): Audit[] {
+  const next = [...audit, ...items]
+  if (next.length <= MAX_AUDIT) return next
+  const keep = next.filter(a => a.kind === 'decided' || a.kind === 'amended')
+  if (keep.length >= MAX_AUDIT) return next.slice(-MAX_AUDIT)
+  const rest = new Set(next.filter(a => a.kind !== 'decided' && a.kind !== 'amended').slice(-(MAX_AUDIT - keep.length)))
+  return next.filter(a => a.kind === 'decided' || a.kind === 'amended' || rest.has(a))
+}
 // The plain-words fields on a task page, and a reason or outcome, are cut to this many characters.
 const MAX_TEXT = 400
 const clip = (v: unknown, max = MAX_TEXT) => (typeof v === 'string' ? v.trim().slice(0, max) || undefined : undefined)
@@ -131,8 +142,65 @@ export function doneOf(r: Run): string[] {
   return r.active === 'done' ? ids : ids.slice(0, Math.max(0, ids.indexOf(r.active ?? '')))
 }
 
-// ponytail: two globs meet when one matches the other's text, so `*.ts` and `src/*` pass; intersect the regexes if that bites.
-const globsMeet = (a: string, b: string) => globMatch(a, b) || globMatch(b, a)
+function segMeet(p: string, q: string): boolean {
+  const seen = new Map<number, boolean>()
+  const go = (i: number, j: number): boolean => {
+    const k = i * (q.length + 1) + j
+    const cached = seen.get(k)
+    if (cached !== undefined) return cached
+    let ok = false
+    if (i === p.length && j === q.length) ok = true
+    else if (p[i] === '*' && q[j] === '*') ok = go(i + 1, j) || go(i, j + 1)
+    else if (p[i] === '*') ok = go(i + 1, j) || (j < q.length && go(i, j + 1))
+    else if (q[j] === '*') ok = go(i, j + 1) || (i < p.length && go(i + 1, j))
+    else ok = i < p.length && j < q.length && (p[i] === '?' || q[j] === '?' || p[i] === q[j]) && go(i + 1, j + 1)
+    seen.set(k, ok)
+    return ok
+  }
+  return go(0, 0)
+}
+function segsMeet(A: string[], B: string[]): boolean {
+  const seen = new Map<number, boolean>()
+  const go = (i: number, j: number): boolean => {
+    const k = i * (B.length + 1) + j
+    const cached = seen.get(k)
+    if (cached !== undefined) return cached
+    let ok = false
+    if (i === A.length && j === B.length) ok = true
+    else if (A[i] === '**' && B[j] === '**') ok = go(i + 1, j) || go(i, j + 1)
+    else if (A[i] === '**') ok = go(i + 1, j) || (j < B.length && go(i, j + 1))
+    else if (B[j] === '**') ok = go(i, j + 1) || (i < A.length && go(i + 1, j))
+    else ok = i < A.length && j < B.length && segMeet(A[i]!, B[j]!) && go(i + 1, j + 1)
+    seen.set(k, ok)
+    return ok
+  }
+  return go(0, 0)
+}
+function globVariants(g: string): string[][] {
+  const n = g.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase()
+  if (!n) return [[]]
+  if (!/[*?]/.test(n)) { const s = n.split('/'); return [s, [...s, '**']] }
+  const segs = n.split('/')
+  const out: string[] = []
+  // A ** inside a segment, as in a**b, also matches within one segment: ab, axb.
+  const inline = segs.some(s => s.includes('**') && s !== '**')
+  const flat = inline ? segs.map(s => (s === '**' ? s : s.replace(/\*{2,}/g, '*'))).filter((s, k, all) => s !== '**' || all[k - 1] !== '**') : []
+  for (const s of segs) {
+    if (!s.includes('**') || s === '**') {
+      if (s !== '**' || out.at(-1) !== '**') out.push(s)
+    } else {
+      const parts = s.split('**')
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0 && out.at(-1) !== '**') out.push('**')
+        const edge = (i > 0 ? '*' : '') + parts[i]! + (i < parts.length - 1 ? '*' : '')
+        if (edge) out.push(edge)
+      }
+    }
+  }
+  return inline ? [out, flat] : [out]
+}
+export const globsMeet = (a: string, b: string): boolean =>
+  globMatch(a, b) || globMatch(b, a) || globVariants(a).some(va => globVariants(b).some(vb => segsMeet(va, vb)))
 
 // ---- members (parallel states) ----
 
@@ -343,8 +411,14 @@ export const tokenSplit = (S: Spend[]) =>
   S.reduce((a, s) => ({ cached: a.cached + s.cacheRead, uncached: a.uncached + s.input + s.cacheWrite, out: a.out + s.output }), { cached: 0, uncached: 0, out: 0 })
 
 // A prompt the user typed, or a question they answered: what waited on them may go on, and the auto-continue count
-// starts again. The user had the floor, so files may have changed.
-export const heard = (r: Run, at: number): Run => (isLive(r) ? touched({ ...r, heardAt: at, auto: 0 }) : r)
+// starts again. The user had the floor, so files may have changed. agrees: what they said can approve a breaking
+// escalation waiting on them; a refusal, a hint or a ready press can't.
+export const heard = (r: Run, at: number, agrees = true): Run => (isLive(r) ? touched({
+  ...r,
+  heardAt: at,
+  auto: 0,
+  ...(agrees && r.breakingAt !== undefined && at >= r.breakingAt ? { breakingOk: true, breakingAt: undefined } : {}),
+}) : r)
 // When the state was last entered. A resume continues the same entry, so it counts from the visit that entered.
 export const enteredAt = (r: Run, id: string) => taskIn(r.tasks, id)?.visits.findLast(v => !v.cont)?.from ?? 0
 
@@ -381,7 +455,7 @@ function freeWeights(r: Run, t: string): Run {
   return went.length ? {
     ...r,
     plan: { ...r.plan!, states: r.plan!.states.map(s => (owed(s) ? { ...s, weightOk: true as const } : s)) },
-    audit: [...r.audit, ...went.map(s => ({ step: r.step + 1, t, state: s.id, kind: 'decided' as const, text: `Went ${s.weight} hands-free: ${s.weightWhy}` }))],
+    audit: pushAudit(r.audit, ...went.map(s => ({ step: r.step + 1, t, state: s.id, kind: 'decided' as const, text: `Went ${s.weight} hands-free: ${s.weightWhy}` }))),
   } : r
 }
 // What Claude does while the user is hands-free, worded once for every message that says it.
@@ -533,19 +607,34 @@ export function relInput(root: string, i: PlanInput): PlanInput {
 // id: the state whose files count, a member's own when the edit is in its worktree.
 export function outOfScope(r: Run, rel: string, root = '', id = r.active): string | undefined {
   const st = stateOf(r, id)
-  if (!st || st.files.some(g => globMatch((root && relPath(root, g)) || g, rel))) return undefined
-  const allowed = st.files.length ? st.files.join(', ') : 'none: this state edits nothing'
-  const fix = id === r.active
-    ? `If the plan needs it, call plan with action "amend", the file and a reason; amendments that aren't breaking don't need the user. If a check here failed because of code another state owns, go back along a loop with "advance".`
-    : "Only the main conversation can widen a state's files. Stop and say what you need."
-  return `${rel} is outside the files of state ${st.id} (${allowed}). ${fix}`
+  if (!st) return undefined
+  const norm = (g: string) => (root && relPath(root, g)) || g
+  if (!st.files.some(g => globMatch(norm(g), rel))) {
+    const allowed = st.files.length ? st.files.join(', ') : 'none: this state edits nothing'
+    const fix = id === r.active
+      ? `If the plan needs it, call plan with action "amend", the file and a reason; amendments that aren't breaking don't need the user. If a check here failed because of code another state owns, go back along a loop with "advance".`
+      : "Only the main conversation can widen a state's files. Stop and say what you need."
+    return `${rel} is outside the files of state ${st.id} (${allowed}). ${fix}`
+  }
+  const kind = breakingKind(rel)
+  if (kind && st.amendedFiles?.length) {
+    const amended = new Set(st.amendedFiles)
+    const locked = st.files.filter(f => !amended.has(f))
+    if (!locked.some(g => globMatch(norm(g), rel)) && st.amendedFiles.some(g => globMatch(norm(g), rel))) {
+      return `${rel} looks like ${kind}, which is on the breaking list, and was only opened by an unapproved amend. Call plan with action "escalate" and kind "breaking", ask the user, then amend ${rel}.`
+    }
+  }
+  return undefined
 }
 
 // A file of a done state, open to the active state for fixes (from a review, say): the first such state. Not one a
-// member works on, nor a skipped one, which has no check to run again. advance runs the fixed state's check.
+// member works on, nor a skipped one, which has no check to run again, nor from a read-only or workflow state.
+// advance runs the fixed state's check.
 // ponytail: a done state with a broad glob opens all of it; narrow globs keep fixes narrow.
 export function fixOf(r: Run, rel: string, root = ''): string | undefined {
   if (!isLive(r)) return undefined
+  const active = stateOf(r)
+  if (!active || !active.files.length || active.workflow) return undefined
   const mine = (s?: StateDef) => !!s?.files.some(g => globMatch((root && relPath(root, g)) || g, rel))
   if (Object.keys(r.running ?? {}).some(id => mine(stateOf(r, id)))) return undefined
   const done = doneOf(r)
@@ -617,7 +706,7 @@ export function failSig(output: string): { sig: string; sigText: string; fails: 
 // fix: the done state an edit fixes. tail: the end of a check's output.
 export type Observed =
   | { kind: 'plan' | 'ask' | 'look'; label: string; denied?: boolean; fp?: string }
-  | { kind: 'edit'; label: string; file: string; ver?: string; before?: string; denied?: boolean; fix?: string }
+  | { kind: 'edit'; label: string; file: string; ver?: string; before?: string; denied?: boolean; why?: string; fix?: string }
   | { kind: 'check'; label: string; pass: boolean; sig: string; sigText: string; fails: number; touches?: number; tail?: string; ms?: number }
 
 // A read or command's identity: the tool, its input and its output, with times and the like taken out of the output
@@ -646,14 +735,14 @@ export const lastLines = (text: string, n = 20) => tailOf(text).split(/\r?\n/).s
 
 const AUDIT_ON: Partial<Record<Kind, [AuditKind, AuditKind]>> = { ask: ['blocked', 'asked'], plan: ['refused', 'refused'], edit: ['refused', 'refused'] }
 
-export function observe(r: Run, o: Observed, t: string): { run: Run; note?: string; trapped?: Trap } {
+export function observe(r: Run, o: Observed, t: string, at?: number): { run: Run; note?: string; trapped?: Trap } {
   if (!isLive(r)) return { run: r }
   const step = r.step + 1
   const state = r.active!
   let visit = visitOf(r)
   const lastCheck = visit.findLast(c => c.kind === 'check')
   const failing = lastCheck !== undefined && !lastCheck.pass
-  const c: Call = { step, t, state, kind: o.kind, label: o.label, u: 0, n: 0, S: 0, R: 0, p: 0, H: 1 }
+  const c: Call = { step, t, ...(at !== undefined ? { at } : {}), state, kind: o.kind, label: o.label, u: 0, n: 0, S: 0, R: 0, p: 0, H: 1 }
   const audit = [...r.audit]
   const log = [...r.log]
   let lastFail = r.lastFail
@@ -679,7 +768,7 @@ export function observe(r: Run, o: Observed, t: string): { run: Run; note?: stri
     c.denied = true
     if (o.kind === 'edit') c.file = o.file
     const kinds = AUDIT_ON[o.kind]
-    if (kinds) audit.push({ step, t, state, kind: kinds[0], text: o.kind === 'edit' ? `Edit refused: ${o.file} is out of scope` : o.kind === 'ask' ? `Question blocked: ${o.label}` : `${o.label} refused` })
+    if (kinds) audit.push({ step, t, state, kind: kinds[0], text: o.kind === 'edit' ? `Edit refused: ${o.why ?? `${o.file} is out of scope`}` : o.kind === 'ask' ? `Question blocked: ${o.label}` : `${o.label} refused` })
   } else if (o.kind === 'edit') {
     c.file = o.file
     if (o.before) c.before = o.before
@@ -719,7 +808,7 @@ export function observe(r: Run, o: Observed, t: string): { run: Run; note?: stri
   c.R = win.filter(x => x.repeat).length / win.length
   const checks = all.filter(x => x.kind === 'check')
   const last = checks.at(-1)
-  if (!last) c.p = 0.5
+  if (!last) c.p = win.length >= K && Math.max(c.S, c.R) >= 1 - THETA ? 1 : 0.5
   else if (last.pass) c.p = 0
   else {
     // The failure was there before the window began: from the checks before it, or the first check when none came before.
@@ -732,8 +821,8 @@ export function observe(r: Run, o: Observed, t: string): { run: Run; note?: stri
   let note: string | undefined
   let trapped: Trap | undefined
   const open = openTrap(r)
-  // The overseer said a mark in this visit was moving: no new one opens until the state is entered again.
-  const muted = r.traps.some(x => x.muted && x.state === state && x.step > r.enteredAt)
+  // The overseer said a mark in this visit was moving: no new one opens during the cooldown.
+  const muted = r.traps.some(x => x.muted && x.state === state && x.step > r.enteredAt && (x.mutedUntil === undefined || step <= x.mutedUntil))
   if (!open && !muted && c.n >= K && c.H <= THETA) {
     const rev = win.findLast(x => x.revisitOf !== undefined)
     const pattern = rev ? 'cycle' : win.filter(x => x.kind === 'look').length * 2 > win.length ? 'drift' : 'static'
@@ -742,18 +831,19 @@ export function observe(r: Run, o: Observed, t: string): { run: Run; note?: stri
     traps = [...traps, trapped]
     c.trapStart = true
     log.push({ t, icon: '⟲', tone: 'err', text: `Stuck · ${pattern}${rev ? ` on ${rev.file}` : ''}` })
-  } else if (open && o.kind === 'check' && c.u === 1) {
-    // It ends when the check result changes, a pass or a failure not seen before, as the paper's recovery rule has it.
-    // Health rising on a few new reads doesn't end it, so it can't open again at note 1.
+  } else if (open && ((o.kind === 'check' && c.u === 1) || (!last && !stateOf(r)?.check && c.H > 0.5))) {
+    // It ends when the check result changes, a pass or a failure not seen before, as the paper's recovery rule has it,
+    // or in a state without a check once enough new progress restores health above 0.5.
     traps = traps.map(x => (x === open ? { ...x, end: step } : x))
-    log.push({ t, icon: '✓', tone: 'ok', text: `Released · ${o.pass ? 'the check passes' : 'the check fails a new way'}` })
+    log.push({ t, icon: '✓', tone: 'ok', text: o.kind === 'check' ? `Released · ${o.pass ? 'the check passes' : 'the check fails a new way'}` : 'Released · making progress again' })
   } else if (open && step - open.lastNote >= K && c.H <= THETA) {
     trapped = { ...open, notes: open.notes + 1, lastNote: step }
     traps = traps.map(x => (x === open ? trapped! : x))
   }
 
   const calls = [...r.calls.filter(x => x.step <= r.enteredAt), ...all].slice(-MAX_CALLS)
-  const run: Run = { ...r, step, calls, traps, audit, log: log.slice(-60), ...(lastFail ? { lastFail } : {}), ...(o.kind === 'edit' && !o.denied ? { tasks: withEdited(r.tasks, state, [o.file]) } : {}) }
+  const trimmedAudit = audit.length > r.audit.length ? pushAudit(r.audit, ...audit.slice(r.audit.length)) : audit
+  const run: Run = { ...r, step, calls, traps: traps.slice(-MAX_TRAPS), audit: trimmedAudit, log: log.slice(-60), ...(lastFail ? { lastFail } : {}), ...(o.kind === 'edit' && !o.denied ? { tasks: withEdited(r.tasks, state, [o.file]) } : {}) }
   if (trapped) note = noteText(run, trapped, c.H)
   return { run, note, trapped }
 }
@@ -782,7 +872,9 @@ function noteText(r: Run, trap: Trap, H: number): string {
   const gap = gapOf(r, stateOf(r, trap.state))
   if (gap) lines.push(`Gap: ${gap}`)
   const edits = editsSince(visitOf(r), visitOf(r).findLast(x => x.kind === 'check')?.step ?? r.enteredAt)
-  if (trap.pattern === 'drift') lines.push('You have been reading the same things again without changing anything while the check fails. Make the smallest edit that tests your current idea, then run the check.')
+  if (trap.pattern === 'drift') lines.push(gap
+    ? 'You have been reading the same things again without changing anything while the check fails. Make the smallest edit that tests your current idea, then run the check.'
+    : 'You have been repeating the same calls without making progress. Try a different approach or move to the next step.')
   else if (edits >= BLIND_EDITS) lines.push(`You have made ${edits} edits since the check last ran. Run the check to see where you stand before the next edit.`)
   else lines.push("Until the failure changes, don't re-apply versions that already failed. Get new evidence before the next edit: read code you haven't read in this state, or log the value that comes out wrong.")
   if (trap.notes >= 2) lines.push(`This is note ${trap.notes}.`)
@@ -871,10 +963,10 @@ function finish(r: Run, i: PlanInput, t: string, now: number, typed: boolean): A
   const { running: _running, pending: _pending, paused: _paused, hung: _hung, lastLoop: _lastLoop, ...rest } = r
   const closed = { why, unfinished, unchecked }
   const run: Run = {
-    ...rest, active: 'done', done: [...done, ...unfinished], closed, enteredAt: r.step, endedAt: now, tasks, auto: 0, askToken: 0, breakingOk: false,
+    ...rest, active: 'done', done: [...done, ...unfinished], closed, enteredAt: r.step, endedAt: now, tasks, auto: 0, askToken: 0, breakingOk: false, breakingAt: undefined,
     skipped: { ...r.skipped, ...Object.fromEntries(unfinished.map(id => [id, `Not finished: ${why}`])) },
     traps: r.traps.map(x => (x.end === undefined ? { ...x, end: r.step } : x)),
-    audit: [...r.audit, { step: r.step + 1, t, state: r.active!, kind: 'decided', text: `Closed the plan: ${why}` }],
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: r.active!, kind: 'decided', text: `Closed the plan: ${why}` }),
     log: [...r.log, { t, icon: '■', tone: 'warn', text: `Plan closed by the user · ${done.length}/${states.length} done` }],
   }
   return { run, ok: true, event: 'complete', text: closedText(closed) }
@@ -889,11 +981,11 @@ function propose(r: Run, i: PlanInput, t: string, now: number): Acted {
   if (!intent) return refuse(r, 'propose needs "intent": what you will do in this state, in plain words.')
   const run: Run = {
     ...r, pending: { state: st.id, at: now, step: r.step + 1, kind: 'before', text: intent },
-    audit: [...r.audit, { step: r.step + 1, t, state: st.id, kind: 'asked', text: `Proposed: ${intent}` }],
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: st.id, kind: 'asked', text: `Proposed: ${intent}` }),
     log: [...r.log, { t, icon: '?', tone: 'ask', text: `${st.id} · asks for your OK` }],
   }
   if (r.handsFree) {
-    return { run: { ...run, audit: [...r.audit, { step: r.step + 1, t, state: st.id, kind: 'decided', text: `Went ahead hands-free: ${intent}` }] }, ok: true,
+    return { run: { ...run, audit: pushAudit(r.audit, { step: r.step + 1, t, state: st.id, kind: 'decided', text: `Went ahead hands-free: ${intent}` }) }, ok: true,
       text: `The user is hands-free, so go ahead with ${st.id} as proposed. Sentinel lists it for them to check later.` }
   }
   return { run, ok: true, stop: 'before', text: `The user sees your proposal above the prompt and on the dashboard. Put it in your reply too, then stop your turn and wait. Edits in ${st.id} open once they answer; if they ask for changes, propose again.` }
@@ -938,10 +1030,10 @@ export function stopSettled(r: Run, a: Answer, t: string, now: number): Run {
   if (!p || a.how === 'none') return r
   const what = p.kind === 'before' ? 'proposal' : 'work'
   const said = a.how === 'yes' ? `Approved the ${what} in the dialog.` : a.how === 'no' ? `Said no to the ${what} in the dialog.` : `Answered the ${what} in the dialog: ${a.words}`
-  const heardR = heard(r, now)
+  const heardR = heard(r, now, a.how === 'yes')
   return {
     ...heardR, pending: a.how === 'yes' ? { ...p, ok: true } : undefined,
-    audit: [...heardR.audit, { step: heardR.step, t, state: p.state, kind: 'decided', text: said }],
+    audit: pushAudit(heardR.audit, { step: heardR.step, t, state: p.state, kind: 'decided', text: said }),
     log: [...heardR.log, { t, icon: a.how === 'yes' ? '✓' : '?', tone: a.how === 'yes' ? 'ok' : 'ask', text: `${p.state} · ${a.how === 'yes' ? 'approved' : a.how === 'no' ? 'said no' : 'answered'}` }],
   }
 }
@@ -1030,7 +1122,7 @@ function skip(r: Run, i: PlanInput, t: string, now: number, proofs: Proofs, type
   const reason = clip(i.reason) ?? 'The user skipped it.'
   const marked: Run = {
     ...r, skipped: { ...r.skipped, [id]: reason },
-    audit: [...r.audit, { step: r.step + 1, t, state: id, kind: 'decided', text: typed ? `Skipped ${id}: ${reason}` : `Skipped ${id} hands-free, for you to finish later: ${reason}` }],
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: id, kind: 'decided', text: typed ? `Skipped ${id}: ${reason}` : `Skipped ${id} hands-free, for you to finish later: ${reason}` }),
     log: [...r.log, { t, icon: '–', tone: 'dim', text: `${id} · skipped` }],
   }
   if (id !== r.active) {
@@ -1081,7 +1173,7 @@ export function revised(r: Run, i: PlanInput): PlanInput | string {
   const cut = loops?.find(l => l.some(id => !order.includes(id)))
   if (cut) return `The loop ${cut.join(' → ')} ends at a state the new order leaves out. Send "loops" as they should be.`
   return {
-    ...base, action: 'define', states: order.map(id => sent.get(id) ?? had.get(id)!), loops,
+    ...base, action: 'define', states: order.map(id => (had.get(id)?.flow ? had.get(id)! : (sent.get(id) ?? had.get(id)!))), loops,
     title: i.title ?? base.title, source: i.source ?? base.source, start: i.start ?? base.start, decisions: i.decisions ?? base.decisions, named: i.named, messages: i.messages,
     ...(i.depth ? { depth: i.depth } : {}),
     // Sent, they replace the draft's list; kept, they lose the steps the new order leaves out.
@@ -1220,22 +1312,40 @@ export const skillsFor = (r: Run, id?: string | null): string[] => {
   return [...new Set([...(r.plan?.skills ?? []), ...(st?.skills ?? []), ...(st?.workflow?.ok ? ['workflow-authoring'] : [])])]
 }
 // A name as a whole word in a text: letters, digits, - and _ on neither side.
-const named = (text: string, word: string) => new RegExp(`(^|[^\\w-])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w-])`, 'i').test(text)
+const wordRe = (word: string) => new RegExp(`(?:^|[^\\w-])(${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?=$|[^\\w-])`, 'i')
+const named = (text: string, word: string) => wordRe(word).test(text)
+const NEG_WORD = /\b(?:don't|do not|dont|doesn't|does not|didn't|did not|won't|will not|can't|cannot|no|not|never|without|avoid|skip|stop|disable|turn off|ban|forbid|disallow)\b/i
+const CLAUSE_BREAK = /[.!?;,\n]+|\b(?:but|however|instead|rather)\b/i
+// True when at least one clause matches `re` positively (no negation before it and not followed by "off"/"disabled").
+function positivelyNamed(text: string, re: RegExp): boolean {
+  for (const raw of text.split(CLAUSE_BREAK)) {
+    const clause = raw.trim()
+    if (!clause) continue
+    const m = re.exec(clause)
+    if (!m) continue
+    const matched = m[1] ?? m[0]
+    const at = m.index + (m[0].length - matched.length)
+    const prefix = clause.slice(0, at)
+    const tail = clause.slice(m.index + m[0].length)
+    if (!NEG_WORD.test(prefix) && !/^\s+(?:off|disabled)\b/i.test(tail)) return true
+  }
+  return false
+}
 // The words that name a skill: plugin:skill, the plugin and the skill alone.
 const wordsOf = (name: string) => [...new Set([name, ...name.split(':')])]
-// A skill call goes through when the state may use it, or the user named it in a message.
+// A skill call goes through when the state may use it, or the user named it positively in a message.
 export function skillAllowed(r: Run, id: string | null | undefined, name: string, typed: string[]): boolean {
   // A full name listed allows that skill only; a bare one, any skill whose plugin or own name it is.
   const n = name.toLowerCase()
   if (skillsFor(r, id).some(s => s.toLowerCase() === n || (!s.includes(':') && n.split(':').includes(s.toLowerCase())))) return true
-  return wordsOf(name).some(w => typed.some(m => named(m, w)))
+  return wordsOf(name).some(w => typed.some(m => positivelyNamed(m, wordRe(w))))
 }
 // Another plugin's note goes through when it names a skill the state may use, or a name the user typed: impeccable's
 // carries [impeccable@1]. typed: the user's messages.
 export function noteAllowed(r: Run, id: string | null | undefined, text: string, typed: string[]): boolean {
   if (skillsFor(r, id).some(s => wordsOf(s).some(w => named(text, w)))) return true
   const from = /\[([\w.-]+)@\d+\]/.exec(text)?.[1]
-  return !!from && typed.some(m => named(m, from))
+  return !!from && typed.some(m => positivelyNamed(m, wordRe(from)))
 }
 
 // A step's workflow, as the Library's state-workflows switch allows it: up to `agents` agents that only read, on `model` at most.
@@ -1308,9 +1418,10 @@ const workflowHere = (st: StateDef) => {
 }
 
 // While the plan runs, with the switch on. A Workflow call goes through in a step with an approved workflow, or once the
-// user has named a workflow in a message. id: the step the caller works on. A string: why it's held.
+// user has positively named a workflow in a recent message. id: the step the caller works on. A string: why it's held.
+const WORKFLOW_RE = /\b(workflows?)\b/i
 export const workflowHeld = (r: Run, id: string, typed: string[]): string | undefined =>
-  stateOf(r, id)?.workflow?.ok || typed.some(m => /\bworkflows?\b/i.test(m)) ? undefined
+  stateOf(r, id)?.workflow?.ok || typed.slice(-5).some(m => positivelyNamed(m, WORKFLOW_RE)) ? undefined
     : `Sentinel holds the Workflow call: ${id} has no workflow the user approved. Do the step without one. If it can't be done without, say so in your reply and stop; the user allows one by naming a workflow.`
 const NO_TOKENS = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 // A Workflow call that went through: its run belongs to the caller's step.
@@ -1457,7 +1568,7 @@ export const addsMidRun = (r: Run) => isLive(r) && !r.draft && !!r.library?.on.i
 
 // What a state's globs can reach on the breaking list: the glob itself, or a wide one over a path on it.
 // ponytail: src/** can still reach src/auth/x.ts without a stop; check at the edit if that bites.
-const BREAKING_SAMPLES = ['package.json', '.github/x.yml', '.env', 'migrations/x.sql', 'auth/x.ts']
+const BREAKING_SAMPLES = ['package.json', '.github/x.yml', '.env', '.env.local', 'migrations/x.sql', 'auth/x.ts']
 const reachOf = (files: string[]) => files.map(f => breakingKind(f) ?? breakingKind(BREAKING_SAMPLES.find(p => globMatch(f, p)) ?? '')).find(Boolean)
 
 const FIXED_MID_RUN = ['title', 'source', 'start', 'decisions', 'depth', 'points', 'settings'] as const
@@ -1504,7 +1615,7 @@ function addStates(r: Run, i: PlanInput, t: string): Acted {
   const run: Run = {
     ...r, ...(proof.used.length ? { sources: proof.used } : {}),
     plan: { ...r.plan!, states: inOrder(), loops: [...was, ...more.filter(l => !was.some(o => o[0] === l[0] && o[1] === l[1]))] },
-    audit: [...r.audit, ...fresh.map(s => ({ step: r.step + 1, t, state: s.id, kind: 'amended' as const, text: s.added ? `Added ${s.id} with nothing asking for it: ${s.added}` : `Added ${s.id}, asked for: "${s.asked![0]}"` }))],
+    audit: pushAudit(r.audit, ...fresh.map(s => ({ step: r.step + 1, t, state: s.id, kind: 'amended' as const, text: s.added ? `Added ${s.id} with nothing asking for it: ${s.added}` : `Added ${s.id}, asked for: "${s.asked![0]}"` }))),
     log: [...r.log, ...fresh.map(s => ({ t, icon: '+', tone: 'dim' as const, text: `Added ${s.id}${s.added ? ' · nothing asked for it' : ''}${s.look ? ' · asks you first' : ''}` }))],
   }
   const looks = fresh.filter(s => s.look).map(s => `${s.id} asks the user before it starts, because it could involve ${s.look}.`)
@@ -1565,10 +1676,13 @@ function define(r: Run, i: PlanInput, t: string, proofs: Proofs, now: number): A
       if (was?.workflow?.ok && sameWorkflow(s.workflow, was.workflow)) states[k] = { ...states[k]!, workflow: { ...s.workflow!, ok: true } }
     }
   }
+  const skills = skillsFrom(i.skills, 'the plan')
+  if (typeof skills === 'string') return refuse(r, skills)
   const looser = looserLeft(i.library, states)
-  // A workflow runs only once the user keeps it on the draft, so a plan with one is drafted even after a plan-mode sign-off.
+  // Workflows and skills run only once the user reviews and locks the draft, so a plan with either waits as a draft even after a plan-mode sign-off.
   const unkept = states.filter(s => s.workflow && !s.workflow.ok).map(s => s.id)
-  const drafting = r.review || additions.length > 0 || looser.length > 0 || unkept.length > 0
+  const hasSkills = skills.length > 0 || states.some(s => (s.skills?.length ?? 0) > 0)
+  const drafting = r.review || additions.length > 0 || looser.length > 0 || unkept.length > 0 || hasSkills
   const audit: Audit[] = []
   for (const d of i.decisions ?? []) {
     const topic = d.topic?.trim()
@@ -1577,8 +1691,6 @@ function define(r: Run, i: PlanInput, t: string, proofs: Proofs, now: number): A
     audit.push({ step: 0, t, kind: 'decided', text: `${topic} → ${choice}${d.reason?.trim() ? ` (${d.reason.trim()})` : ''}` })
   }
   const source = i.source?.trim()
-  const skills = skillsFrom(i.skills, 'the plan')
-  if (typeof skills === 'string') return refuse(r, skills)
   const plan: Plan = { title: i.title?.trim() || 'Plan', states, loops, lockedAt: t, ...(source ? { source } : {}), ...(skills.length ? { skills } : {}) }
   const prior = states.slice(0, at).map(s => s.id)
   const log: LogLine[] = [{ t, icon: '●', tone: 'acc', text: `${drafting ? 'Drafted' : 'Plan locked'} · ${states.length} states, ${loops.length} loop${loops.length === 1 ? '' : 's'}` }]
@@ -1597,6 +1709,7 @@ function define(r: Run, i: PlanInput, t: string, proofs: Proofs, now: number): A
     const waits = (r.review || !additions.length ? '' : `Nothing the user approved asks for ${additions.join(', ')}, so this waits for their answer instead of locking.\n`)
       + (looser.length ? `Looser than the plan, so these wait for the user's answer: ${looser.join(', ')}. If they lock it without answering, the plan's weight stands.\n` : '')
       + unkept.map(id => `The workflow on ${id} waits for the user's Keep on the draft, where it shows a cost estimate. If they lock it without keeping it, ${id} runs without it.\n`).join('')
+      + (!r.review && hasSkills ? 'Skills listed on this plan wait for the user\'s review on the draft before locking.\n' : '')
     const text = `${waits}Draft saved: ${rail}, starting at ${run.active}.${before}\nThe user checks it in the Sentinel pane and locks it with /sentinel lock, or tells you what to change (then call revise with what changes).${ticks} Stop here and wait for them.`
     return { run: { ...r, review: true, draft: run, held: { ...i, named: undefined, messages: undefined, depth: depth.length ? depth : undefined, points: points.length ? points : undefined }, quiet: true }, ok: true, event: 'drafted', text }
   }
@@ -1657,7 +1770,7 @@ function mapChange(r: Run, i: PlanInput, t: string): Acted {
   const what = [drew.length ? `drew ${drew.join(', ')}` : drop.length ? '' : 'changed lines or people', drop.length ? `took off ${drop.join(', ')} (${reason})` : ''].filter(Boolean).join('; ')
   const run: Run = {
     ...r, drawing: { map, ...(d?.locked ? { locked: d.locked } : {}), warnings, exists: i.drawn.exists },
-    audit: [...r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'amended', text: `Map: ${what}` }],
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'amended', text: `Map: ${what}` }),
     log: [...r.log, { t, icon: '+', tone: 'acc', text: `Map · ${what}` }],
   }
   return { run, ok: true, text: `Map updated: ${what}.${mapNote(run.drawing)}` }
@@ -1981,6 +2094,7 @@ export const SETTINGS_OFF = "The Library's per-state settings are off, so Sentin
 function notTyped(typed: readonly string[], quote: string, name: string, short: boolean): string | undefined {
   const verdicts = typed.map(m => checkSetting(m, quote, name, short))
   if (verdicts.includes('ok')) return undefined
+  if (verdicts.includes('negated')) return `"${shown(quote)}" tells Sentinel not to do that, so it doesn't show the user asked for it.`
   if (verdicts.includes('unnamed')) return `"${shown(quote)}" doesn't name ${name}, so it doesn't show the user asked for it. Quote words that name it, or send your own reason instead: it then waits for them.`
   if (verdicts.includes('short')) return `"${shown(quote)}" is too short to count: quote at least ${MIN_WORDS} words${short ? `, or ${name} and one more word` : ''}, or a whole message.`
   return `"${shown(quote)}" isn't in what the user typed, word for word. Copy their words, or send your own reason instead: a stricter setting then applies and a looser one waits for them.`
@@ -2063,7 +2177,9 @@ export function notAsked(last: string | undefined, quote: string | undefined, as
   if (v === 'missing' || v === 'empty' || v === 'excluded') return `"${shown(q)}" isn't in the user's last message, word for word. Only their last message counts, so ask them again if they said it before that.`
   const name = ask.names.find(n => namesIn(q, n))
   if (!name) return `"${shown(q)}" doesn't name ${ask.names[0]}, so it doesn't show they asked for this. Quote their words that name it.`
-  if (checkSetting(last, q, name, !ask.looser) !== 'ok') return `"${shown(q)}" is too short to count: quote at least ${MIN_WORDS} of their words${ask.looser ? '' : `, or ${name} and one more`}, or their whole message.`
+  const sv = checkSetting(last, q, name, !ask.looser)
+  if (sv === 'negated') return `"${shown(q)}" tells Sentinel not to do that, so it doesn't show they asked for this.`
+  if (sv !== 'ok') return `"${shown(q)}" is too short to count: quote at least ${MIN_WORDS} of their words${ask.looser ? '' : `, or ${name} and one more`}, or their whole message.`
   if (ask.also && !ask.also.some(a => namesIn(q, a))) return `"${shown(q)}" doesn't say ${ask.also.map(a => `"${a}"`).join(' or ')}, so it doesn't show they asked for this. Quote their words that do.`
   if (ask.place === 'everywhere' && !EVERY_PROJECT.some(p => namesIn(q, p))) return `"${shown(q)}" doesn't say every project. A change for every project needs their words to say so: "every project", "everywhere" or "all projects".`
   if (ask.place === 'preset' && !['preset', ...(preset ? [preset] : [])].some(p => namesIn(q, p))) return `"${shown(q)}" doesn't name the preset. A change in the preset${preset ? ` ${preset}` : ''} needs their words to name it: "preset"${preset ? ` or "${preset}"` : ''}.`
@@ -2389,7 +2505,7 @@ export function snapWanted(r: Run): boolean {
 export function rerunOf(r: Run): { sha: string; tests: string[]; code: string[] } | string | undefined {
   const st = stateOf(r)
   const snap = snapOf(r)
-  if (!st || !snap?.sha || r.audit.some(a => a.kind === 'decided' && a.by === 'claude' && a.state === st.id && a.step > r.enteredAt && /fails[- ]without[- ]change/i.test(a.text.split(' → ')[0]!))) return undefined
+  if (!st || !snap?.sha || r.audit.some(a => a.kind === 'decided' && a.by === 'claude' && a.approved && a.state === st.id && a.step > r.enteredAt && /fails[- ]without[- ]change/i.test(a.text.split(' → ')[0]!))) return undefined
   const files = [...new Set(editedAfter(r, r.enteredAt))]
   const tests = files.filter(isTestFile)
   const code = files.filter(f => !isTestFile(f))
@@ -2443,13 +2559,13 @@ function advance(r: Run, i: PlanInput, t: string, now: number, proofs: Proofs = 
       return {
         run: { ...r, log: [...r.log, { t, icon: '!', tone: 'warn', text: `${st.id} · check passes without the change` }] }, ok: false,
         text: `\`${st.check}\` passes in a copy of the project that has ${st.id}'s test changes (${without.tests.join(', ')}) but not its code changes (${without.code.join(', ')}), so it doesn't show the change works. `
-          + `Tighten the test so it fails without the change, then advance again. If it can't, such as a refactor that has to keep passing, record why with "decide" and the topic "fails-without-change", then advance again.`,
+          + `Tighten the test so it fails without the change, then advance again. If it can't, such as a refactor that has to keep passing, call "escalate" with kind "breaking", ask the user, and once they reply record it with "decide" and the topic "fails-without-change", then advance again.`,
       }
     }
     // Finished work goes to the user once, and again if it changed after they saw it. Hands-free, it passes and is
     // listed for them to check later.
     const said = clip(outcome ?? evidence, 1500)
-    if (waitOf(st) === 'after' && r.handsFree) r = { ...r, audit: [...r.audit, { step: r.step + 1, t, state: st.id, kind: 'decided', text: `Passed its review hands-free${said ? `: ${said}` : ''}` }] }
+    if (waitOf(st) === 'after' && r.handsFree) r = { ...r, audit: pushAudit(r.audit, { step: r.step + 1, t, state: st.id, kind: 'decided', text: `Passed its review hands-free${said ? `: ${said}` : ''}` }) }
     else if (waitOf(st) === 'after') {
       const p = pendingOf(r)
       // A helper's edit counts too. One stamped with the ask's own step landed after it, as the advance is counted on return.
@@ -2465,7 +2581,7 @@ function advance(r: Run, i: PlanInput, t: string, now: number, proofs: Proofs = 
         const text = clip(outcome ?? evidence, 1500)
         const run: Run = {
           ...r, pending: { state: st.id, at: now, step: r.step + 1, kind: 'after', ...(text ? { text } : {}) },
-          audit: [...r.audit, { step: r.step + 1, t, state: st.id, kind: 'asked', text: `Ready for review${text ? `: ${text}` : ''}` }],
+          audit: pushAudit(r.audit, { step: r.step + 1, t, state: st.id, kind: 'asked', text: `Ready for review${text ? `: ${text}` : ''}` }),
           log: [...r.log, { t, icon: '?', tone: 'ask', text: `${st.id} · ready for your review` }],
         }
         return { run, ok: false, stop: 'after', text: `${st.id} is done, and the user reviews it before it moves on. They see your outcome above the prompt and on the dashboard. Say in your reply what was done and what they should check, then stop your turn and wait. Call advance again once they answer.` }
@@ -2508,7 +2624,7 @@ function advance(r: Run, i: PlanInput, t: string, now: number, proofs: Proofs = 
   const run: Run = {
     ...r, active: to, done, ...(running ? { running } : {}), enteredAt: r.step, loops, lastLoop: isLoop ? key : undefined,
     traps: r.traps.map(x => (x.end === undefined ? { ...x, end: r.step } : x)),
-    log: [...r.log, line], auto: 0, askToken: 0, breakingOk: false,
+    log: [...r.log, line], auto: 0, askToken: 0, breakingOk: false, breakingAt: undefined,
     tasks, ...(to === 'done' ? { endedAt: now } : {}),
     // Moving on: each look at this state answered on its way here, and how long the state then took.
     ...(r.looks && !back ? { looks: r.looks.map(l => (l.state === st.id && l.toAdvanceMin === undefined ? { ...l, toAdvanceMin: Math.max(0, Math.round((now - l.at) / 60_000)) } : l)) } : {}),
@@ -2533,13 +2649,45 @@ function reopen(r: Run, st: StateDef, failed: StateDef[], proofs: Proofs, outcom
     log: [...r.log, { t, icon: '↺', tone: 'err', text: `Final check · ${ids.join(', ')} failing · reopened` }],
     trips: [...(r.trips ?? []), { from: st.id, to: first, at: now, t, reason: clip(`Final check: ${why.join('; ')}`)! }],
     startChecked: [...new Set([...(r.startChecked ?? []), ...ids])],
-    auto: 0, askToken: 0, breakingOk: false, tasks,
+    auto: 0, askToken: 0, breakingOk: false, breakingAt: undefined, tasks,
   }
   return {
     run, ok: true,
     text: `${st.id} is done, but the plan is not complete yet. Before finishing, Sentinel ran the checks of the done states again, and these fail now:\n${why.map((w, k) => withTail(w, proofs[checks[k]!], k)).join('\n')}\n`
       + `Later work may have broken them, or they relied on something that changed. Reopened: ${ids.join(', ')}. Moved to ${first}. If a check no longer applies, amend it with a reason.\n${here(run)}`,
   }
+}
+
+const TRAILING_NOOP = /\|\|\s*(?:true|:|exit\s+0|echo(?:\s+[^|&;]*)?|printf(?:\s+[^|&;]*)?)\s*;?\s*$/i
+// The last statement after ; or a newline sets the exit code, so a no-op there hides what ran before it.
+const MASKS_LAST = /^(?:true|:|pwd|exit\s+0|sleep\s+\S+|(?:echo|printf)\b.*|cd(?:\s+.*)?)$/i
+// A pipeline exits with its last command's code, so one of these at the end hides a failure unless pipefail is set.
+const SINK = /^(?:tee|cat|head|tail|true|:|echo|printf)(?:\s|$)/i
+// ponytail: splits on ; | and newlines without reading quotes, so `node -e "a; b"` is cut in two; good enough to catch the
+// usual masks, and a real check rarely ends its quoted script with a bare no-op.
+export function isTrivialCheck(cmd: string): boolean {
+  const clean = cmd.trim()
+  if (!clean || TRAILING_NOOP.test(clean)) return true
+  const statements = clean.split(/;|\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#'))
+  const last = statements.at(-1)
+  // Under set -e a failing statement ends the script first, so the no-op at the end hides nothing.
+  const errexit = /\bset\s+(?:-[a-z]*e[a-z]*\b|-o\s+errexit\b)/i.test(clean)
+  if (!errexit && statements.length > 1 && last && last.split('&&').every(s => MASKS_LAST.test(s.trim().replace(/^[({]\s*|\s*[)}]$/g, '')))) return true
+  const masked = (seg: string) => {
+    const parts = seg.split(/(?<!\|)\|(?!\|)&?/)
+    return parts.length > 1 && SINK.test(parts.at(-1)!.trim().replace(/\s*[)}]+$/, ''))
+  }
+  if (!/\bpipefail\b/.test(clean) && clean.split(/&&|\|\||;|\r?\n/).some(masked)) return true
+  const rawSegs = clean.split(/(?:&&|;|\r?\n)+/).map(s => s.trim()).filter(s => s && !s.startsWith('#'))
+  const segs = rawSegs.filter(s => !/^(?:\(\s*)?cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*\)?$/i.test(s))
+  if (!segs.length) return true
+  return segs.every(s => {
+    const t = s.replace(/^[({]\s*|\s*[)}]$/g, '').trim()
+    return /^(?:true|:|pwd|exit(?:\s+0)?|sleep\s+\d+(?:\.\d+)?)$/i.test(t)
+      || /^(?:echo|printf)\b[^|><`]*$/i.test(t)
+      || /^node\s+(?:-e|--eval)\s+(['"])[\s;]*(?:process\.exit\s*\(\s*0?\s*\)|console\.log\([^)]*\))?[\s;]*\1$/i.test(t)
+      || /^python3?\s+-c\s+(['"])[\s;]*(?:pass|sys\.exit\s*\(\s*0?\s*\)|print\([^)]*\))?[\s;]*\1$/i.test(t)
+  })
 }
 
 function amend(r: Run, i: PlanInput, t: string): Acted {
@@ -2551,19 +2699,41 @@ function amend(r: Run, i: PlanInput, t: string): Acted {
   const check = i.check?.trim()
   if (!files.length && !check) return refuse(r, 'amend needs files to add, or a new check.')
   if (files.length && st.workflow) return refuse(r, WORKFLOW_NO_FILES)
-  const risky = files.find(f => breakingKind(f))
-  if (risky && !r.breakingOk) return refuse(r, `${risky} looks like ${breakingKind(risky)}, which is on the breaking list. Call plan with action "escalate" and kind "breaking", ask the user, then amend.`)
+  if (files.some(f => /(^|\/)\.sentinel(\/|$)/i.test(f))) return refuse(r, "Sentinel's files in .sentinel/ cannot be added to a state.")
+  const riskyKind = reachOf(files)
+  if (riskyKind && !r.breakingOk) {
+    if (r.breakingAt !== undefined) return refuse(r, `Waiting for the user's answer to your breaking escalation (${riskyKind}). Ask the user or stop your turn and wait for their reply before amending.`)
+    return refuse(r, `${files.join(', ')} looks like ${riskyKind}, which is on the breaking list. Call plan with action "escalate" and kind "breaking", ask the user, then amend.`)
+  }
+  if (check && isTrivialCheck(check)) return refuse(r, `\`${check}\` is a no-op check, or its exit code is hidden (a no-op at the end, \`|| true\`, or a pipe into tee, cat, head or tail without \`set -o pipefail\`), so it doesn't verify the work. Provide a real test, build, or check command.`)
+  if (check && st.check && !sameText(check, st.check) && !r.breakingOk) {
+    if (r.breakingAt !== undefined) return refuse(r, `Waiting for the user's answer to your breaking escalation before changing ${st.id}'s check. Ask the user or stop your turn and wait for their reply.`)
+    return refuse(r, `Changing ${st.id}'s check from \`${st.check}\` to \`${check}\` needs the user's OK. Call plan with action "escalate" and kind "breaking", ask the user, then amend.`)
+  }
   // A member edits its state's files in its own worktree, and its work comes back over the project's.
   for (const f of files) {
     const owner = Object.keys(r.running ?? {}).find(id => stateOf(r, id)?.files.some(g => globsMeet(f, g)))
     if (owner) return refuse(r, `${f} may be edited by ${owner}, which a member agent is working on now. Wait until Sentinel says ${owner} is in, then amend.`)
   }
-  const nextState: StateDef = { ...st, files: [...new Set([...st.files, ...files])], ...(check ? { check } : {}) }
+  const existing = new Set(st.files)
+  const addedNew = files.filter(f => !existing.has(f))
+  const amendedFiles = r.breakingOk
+    ? st.amendedFiles?.filter(f => !files.includes(f))
+    : [...new Set([...(st.amendedFiles ?? []), ...addedNew])]
+  const nextState: StateDef = {
+    ...st,
+    files: [...new Set([...st.files, ...files])],
+    ...(amendedFiles?.length ? { amendedFiles } : { amendedFiles: undefined }),
+    ...(check ? { check } : {}),
+  }
   const plan = { ...r.plan!, states: r.plan!.states.map(s => (s === st ? nextState : s)) }
   const what = [files.length ? `+${files.join(', +')}` : '', check ? `check \`${st.check ?? 'none'}\` → \`${check}\`` : ''].filter(Boolean).join('; ')
+  const startChecked = check && check !== st.check ? r.startChecked?.filter(id => id !== st.id) : r.startChecked
+  const clearEsc = !blockedOn(r) && (r.breakingOk || (r.breakingAt === undefined && !waitingOn(r)))
   const run: Run = {
-    ...r, plan, breakingOk: false, escalatedAt: undefined,
-    audit: [...r.audit, { step: r.step + 1, t, state: st.id, kind: 'amended', text: `${st.id}: ${what} (${reason})` }],
+    ...r, plan, ...(r.breakingOk ? { breakingOk: false, breakingAt: undefined } : {}), escalatedAt: clearEsc ? undefined : r.escalatedAt,
+    ...(startChecked ? { startChecked } : {}),
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: st.id, kind: 'amended', text: `${st.id}: ${what} (${reason})` }),
     log: [...r.log, { t, icon: '+', tone: 'warn', text: `Amended · ${what}` }],
   }
   return { run, ok: true, text: `Amended ${st.id}: ${what}.\n${here(run)}` }
@@ -2574,11 +2744,18 @@ function decide(r: Run, i: PlanInput, t: string): Acted {
   const topic = i.topic?.trim()
   const choice = i.choice?.trim()
   if (!topic || !choice) return refuse(r, 'decide needs a topic and a choice.')
+  const waivesRerun = /fails[- ]without[- ]change/i.test(topic)
+  if (waivesRerun && !r.handsFree && !r.breakingOk) {
+    return refuse(r, 'Waiving fails-without-change needs the user\'s OK. Call plan with action "escalate" and kind "breaking", ask the user, and once they reply record it with "decide" and topic "fails-without-change".')
+  }
   const text = `${topic} → ${choice}${i.reason?.trim() ? ` (${i.reason.trim()})` : ''}`
-  // A choice made after an escalation settles it.
+  const consumed = waivesRerun && r.breakingOk
+  const clearEsc = r.breakingAt === undefined && (!waitingOn(r) || !!blockedOn(r) || consumed)
   const run: Run = {
-    ...r, escalatedAt: undefined,
-    audit: [...r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'decided', text, by: 'claude' }],
+    ...r,
+    ...(clearEsc ? { escalatedAt: undefined } : {}),
+    ...(consumed ? { breakingOk: false, breakingAt: undefined } : {}),
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'decided', text, by: 'claude', ...(waivesRerun ? { approved: true as const } : {}) }),
     log: [...r.log, { t, icon: '◆', tone: 'acc', text: `Decided · ${text}` }],
   }
   return { run, ok: true, text: 'Recorded. Continue with the plan.' }
@@ -2604,10 +2781,11 @@ function skipFor(r: Run, i: PlanInput, t: string): Acted {
   if (!asked.length || not.length) return refuse(r, `${st.id} wasn't told ${not.join(', ') || name}, so there is nothing to skip. ${can.length ? `These can: ${can.join(', ')}.` : 'It was told no instruction.'}`)
   const names = [...new Set(found as string[])]
   const text = `Skipped ${names.join(', ')} for ${st.id}: ${why}`
+  const clearEsc = r.breakingAt === undefined && (!waitingOn(r) || !!blockedOn(r))
   return {
     run: {
-      ...r, escalatedAt: undefined,
-      audit: [...r.audit, ...names.map(n => ({ step: r.step + 1, t, state: st.id, kind: 'decided' as const, text: `Skipped ${n} for ${st.id}: ${why}`, by: 'claude' as const, skip: { name: n, why: why.slice(0, MAX_WHY) } }))],
+      ...r, ...(clearEsc ? { escalatedAt: undefined } : {}),
+      audit: pushAudit(r.audit, ...names.map(n => ({ step: r.step + 1, t, state: st.id, kind: 'decided' as const, text: `Skipped ${n} for ${st.id}: ${why}`, by: 'claude' as const, skip: { name: n, why: why.slice(0, MAX_WHY) } }))),
       log: [...r.log, { t, icon: '◆', tone: 'acc', text: `Decided · ${text}` }],
     },
     ok: true, text: 'Recorded. Continue with the plan.',
@@ -2622,7 +2800,7 @@ function escalate(r: Run, i: PlanInput, t: string, now: number): Acted {
       ok: true,
       run: {
         ...r, quiet: true, escalatedAt: now, blocked: { what: reason, at: now },
-        audit: [...r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'escalated', text: `Blocked: ${reason}` }],
+        audit: pushAudit(r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'escalated', text: `Blocked: ${reason}` }),
         log: [...r.log, { t, icon: '⚑', tone: 'acc', text: 'Blocked · needs you' }],
       },
       text: "Logged. The user sees what you need. End your turn: Sentinel won't push you on, and you go on when they reply. Questions stay held, so put everything they need in the reason.",
@@ -2641,8 +2819,8 @@ function escalate(r: Run, i: PlanInput, t: string, now: number): Acted {
   const on = free && i.kind === 'stuck' ? builtOn(r, r.active!) : []
   const waits = !free || on.length > 0
   const run: Run = {
-    ...r, askToken: free ? 0 : 1, quiet: waits, breakingOk: i.kind === 'breaking', escalatedAt: waits ? now : undefined,
-    audit: [...r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'escalated', text: `${i.kind === 'breaking' ? 'Breaking' : 'Stuck'}: ${reason}` }],
+    ...r, askToken: free ? 0 : 1, quiet: waits, breakingOk: free && i.kind === 'breaking', breakingAt: !free && i.kind === 'breaking' ? now : undefined, escalatedAt: waits ? now : undefined,
+    audit: pushAudit(r.audit, { step: r.step + 1, t, state: r.active ?? undefined, kind: 'escalated', text: `${i.kind === 'breaking' ? 'Breaking' : 'Stuck'}: ${reason}` }),
     log: [...r.log, { t, icon: '⚑', tone: 'acc', text: `Escalated · ${i.kind}` }],
   }
   const text = !free ? 'Logged. You may ask the user one question now (AskUserQuestion). Record the answer with decide, amend the plan if it needs new files, then continue.'
@@ -2681,7 +2859,10 @@ export function laneCall(r: Run, id: string, name: string, call: { label: string
     id, name: own?.name ?? name, state: memberByAgent(r, id) ?? r.active ?? '', calls: (own?.calls ?? 0) + 1, last: call.label, running: true,
     edits: call.file && !edits.includes(call.file) ? [...edits, call.file] : edits,
   }
-  return touched({ ...r, lanes: own ? lanes.map(l => (l === own ? next : l)) : [...lanes, next] })
+  const allLanes = own ? lanes.map(l => (l === own ? next : l)) : [...lanes, next]
+  const capped = allLanes.length <= MAX_LANES ? allLanes
+    : allLanes.filter((l, idx) => l.running || idx >= allLanes.length - MAX_LANES).slice(-MAX_LANES)
+  return touched({ ...r, lanes: capped })
 }
 
 export const laneDone = (r: Run, id: string): Run =>
@@ -2704,7 +2885,7 @@ export function autoContinue(r: Run, t: string, busy = false, talking = false): 
     go: true,
     run: {
       ...r, auto,
-      audit: [...r.audit, { step: r.step, t, state: r.active ?? undefined, kind: 'auto', text: `Continued after the turn stopped in ${r.active} (${auto}/${cap})` }],
+      audit: pushAudit(r.audit, { step: r.step, t, state: r.active ?? undefined, kind: 'auto', text: `Continued after the turn stopped in ${r.active} (${auto}/${cap})` }),
       log: [...r.log, { t, icon: '↻', tone: 'warn', text: `Auto-continue ${auto}/${cap}` }],
     },
   }
@@ -2851,7 +3032,10 @@ function factsOf(plan: Plan, saved: Source[]) {
   const asks = new Map<string, AskFact[]>()
   for (const { state, quote, from } of matched) {
     const where = !from ? '' : from.kind === 'message' ? `Your message at ${from.at}` : [from.name && base(from.name), sectionOf(from.text, quote)].filter(Boolean).join(', ')
-    asks.set(state, [...(asks.get(state) ?? []), { quote, ...(from ? { source: out.indexOf(from), where } : {}) }])
+    const list = asks.get(state)
+    const item: AskFact = { quote, ...(from ? { source: out.indexOf(from), where } : {}) }
+    if (list) list.push(item)
+    else asks.set(state, [item])
   }
   const facts = { asks, sources }
   FACTS.set(plan, facts)
@@ -2953,8 +3137,10 @@ export function timeFacts(r: Run, id: string): string {
   r.calls.forEach((c, k) => {
     const before = r.calls[k - 1]
     if (c.state !== id || before?.state !== id) return
-    // Across midnight the clock goes back to 00:00.
-    const gap = (minutes(c.t) - minutes(before.t) + 1440) % 1440
+    // Across midnight the clock goes back to 00:00 when numeric timestamps aren't recorded.
+    const gap = c.at !== undefined && before.at !== undefined
+      ? Math.max(0, Math.floor((c.at - before.at) / 60_000))
+      : (minutes(c.t) - minutes(before.t) + 1440) % 1440
     if (gap > longest) [longest, ended] = [gap, c.label]
   })
   const many = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`
@@ -3180,18 +3366,31 @@ export function summarize(top: Run, look: MapLook = {}): VM {
   const visit = phase === 'live' ? visitOf(r) : r.calls.slice(-30)
   const cur = phase === 'live' ? visit.at(-1) : undefined
 
-  // the version of each file as of each call
+  // the version of each file as of each call (shared immutable snapshots + O(C) version maps)
   const running: Record<string, string> = {}
   const versAt = new Map<number, Record<string, string>>()
+  const verMaps = new Map<string, Map<string, string>>()
+  const verBase = new Map<string, boolean>()
+  let snap = running
   for (const c of r.calls) {
-    if (c.file && c.before && !running[c.file]) running[c.file] = c.before
-    if (c.file && c.ver) running[c.file] = c.ver
-    versAt.set(c.step, { ...running })
+    let dirty = false
+    if (c.file && c.before && !running[c.file]) { running[c.file] = c.before; dirty = true }
+    if (c.file && c.ver) { running[c.file] = c.ver; dirty = true }
+    if (dirty) snap = { ...running }
+    versAt.set(c.step, snap)
+    if (c.file) {
+      let m = verMaps.get(c.file)
+      if (!m) { m = new Map(); verMaps.set(c.file, m) }
+      if (!m.size && c.before) { m.set(c.before, 'v0'); verBase.set(c.file, true) }
+      if (c.ver && !m.has(c.ver)) m.set(c.ver, `v${verBase.get(c.file) ? m.size : m.size + 1}`)
+    }
   }
-  const label = (file: string, ver?: string) => verLabel(r.calls, file, ver)
+  const label = (file: string, ver?: string) => (!ver ? '·' : verMaps.get(file)?.get(ver) ?? 'v?')
 
   const edits = visit.filter(c => c.kind === 'edit' && c.ver)
-  const byCount = [...new Set(edits.map(c => c.file!))].sort((a, b) => edits.filter(c => c.file === b).length - edits.filter(c => c.file === a).length)
+  const editCounts = new Map<string, number>()
+  for (const c of edits) editCounts.set(c.file!, (editCounts.get(c.file!) ?? 0) + 1)
+  const byCount = [...editCounts.keys()].sort((a, b) => editCounts.get(b)! - editCounts.get(a)!)
   const mainFile = byCount[0]
   const checks = visit.filter(c => c.kind === 'check')
   const lastCheck = checks.at(-1)
